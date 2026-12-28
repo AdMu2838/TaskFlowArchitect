@@ -10,14 +10,14 @@ import {
   UpdateTaskDetailsUseCase,
   UpdateTaskStatusUseCase
 } from '../../application/use-cases/tasks/UpdateTask';
-import { IEventPublisher } from '../../domain/repositories/IEventPublisher';
 import { IPasswordHasher, ITokenService } from '../../domain/repositories/ISecurityPorts';
 import { ITaskRepository } from '../../domain/repositories/ITaskRepository';
 import { IUserRepository } from '../../domain/repositories/IUserRepository';
 import { InMemoryTaskRepository, InMemoryUserRepository } from '../database/InMemoryRepositories';
 import { PostgresTaskRepository } from '../database/PostgresTaskRepository';
 import { PostgresUserRepository } from '../database/PostgresUserRepository';
-import { InMemoryEventPublisher, RedisStreamEventPublisher } from '../messaging/EventPublishers';
+import { RedisStreamEventPublisher } from '../messaging/EventPublishers';
+import { OutboxRelay } from '../messaging/OutboxRelay';
 import { BcryptPasswordHasher, JwtTokenService } from '../security/SecurityAdapters';
 
 export interface AppContainer {
@@ -25,7 +25,6 @@ export interface AppContainer {
   passwordHasher: IPasswordHasher;
   userRepo: IUserRepository;
   taskRepo: ITaskRepository;
-  eventPublisher: IEventPublisher;
   slaResolver: SlaStrategyResolver;
   useCases: {
     registerUser: RegisterUserUseCase;
@@ -66,18 +65,19 @@ export class AppContainerFactory {
 
     let userRepo: IUserRepository;
     let taskRepo: ITaskRepository;
-    let eventPublisher: IEventPublisher;
     let checkHealth: AppContainer['checkHealth'];
     let shutdown: AppContainer['shutdown'];
 
     if (config.mode === 'production') {
       userRepo = new PostgresUserRepository(config.pool);
       taskRepo = new PostgresTaskRepository(config.pool);
-      eventPublisher = new RedisStreamEventPublisher(config.redis, config.redisStreamKey);
+      const publisher = new RedisStreamEventPublisher(config.redis, config.redisStreamKey);
+      const stop = new AbortController();
+      const relay = new OutboxRelay(config.pool, publisher).run(stop.signal);
 
       checkHealth = async () => {
         await config.pool.query('SELECT 1');
-        const pong = await config.redis.ping();
+        const pong = await config.redis.ping().catch(() => null);
         return {
           postgres: 'up',
           redis: pong === 'PONG' ? 'up' : 'degraded'
@@ -85,12 +85,13 @@ export class AppContainerFactory {
       };
 
       shutdown = async () => {
+        stop.abort();
+        await relay;
         await Promise.allSettled([config.redis.quit(), config.pool.end()]);
       };
     } else {
       userRepo = new InMemoryUserRepository();
       taskRepo = new InMemoryTaskRepository();
-      eventPublisher = new InMemoryEventPublisher();
       checkHealth = async () => ({ postgres: 'in_memory', redis: 'in_memory' });
       shutdown = async () => {};
     }
@@ -100,16 +101,15 @@ export class AppContainerFactory {
       passwordHasher,
       userRepo,
       taskRepo,
-      eventPublisher,
       slaResolver,
       useCases: {
         registerUser: new RegisterUserUseCase(userRepo, passwordHasher, tokenService),
         loginUser: new LoginUserUseCase(userRepo, passwordHasher, tokenService),
-        createTask: new CreateTaskUseCase(taskRepo, eventPublisher, slaResolver),
+        createTask: new CreateTaskUseCase(taskRepo, slaResolver),
         listTasks: new ListTasksUseCase(taskRepo, slaResolver),
-        updateTaskStatus: new UpdateTaskStatusUseCase(taskRepo, eventPublisher, slaResolver),
-        updateTaskDetails: new UpdateTaskDetailsUseCase(taskRepo, eventPublisher, slaResolver),
-        deleteTask: new DeleteTaskUseCase(taskRepo, eventPublisher, slaResolver)
+        updateTaskStatus: new UpdateTaskStatusUseCase(taskRepo, slaResolver),
+        updateTaskDetails: new UpdateTaskDetailsUseCase(taskRepo, slaResolver),
+        deleteTask: new DeleteTaskUseCase(taskRepo, slaResolver)
       },
       checkHealth,
       shutdown

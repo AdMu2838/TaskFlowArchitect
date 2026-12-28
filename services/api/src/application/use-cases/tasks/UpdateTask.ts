@@ -1,6 +1,5 @@
 import { TaskPriority, TaskStatus } from '../../../domain/entities/Task';
 import { NotFoundError } from '../../../domain/errors/DomainError';
-import { IEventPublisher } from '../../../domain/repositories/IEventPublisher';
 import { ITaskRepository } from '../../../domain/repositories/ITaskRepository';
 import { buildTaskEvent, TaskResponseDto, toTaskResponseDto } from '../../dtos/TaskMapper';
 import { SlaStrategyResolver } from '../../strategies/SlaPolicyStrategy';
@@ -15,7 +14,6 @@ export interface UpdateTaskStatusInput {
 export class UpdateTaskStatusUseCase {
   constructor(
     private readonly taskRepo: ITaskRepository,
-    private readonly eventPublisher: IEventPublisher,
     private readonly slaResolver: SlaStrategyResolver
   ) {}
 
@@ -30,10 +28,9 @@ export class UpdateTaskStatusUseCase {
     const changed = task.transitionTo(input.status, now);
 
     if (changed) {
-      await this.taskRepo.save(task);
       const strategy = this.slaResolver.resolve(task.priority);
       const eventType = task.status === 'completed' ? 'task.completed' : 'task.updated';
-      await this.eventPublisher.publish(buildTaskEvent(eventType, task, strategy, now));
+      await this.taskRepo.commit(task, buildTaskEvent(eventType, task, strategy, now));
     }
 
     return toTaskResponseDto(task, this.slaResolver, now);
@@ -52,7 +49,6 @@ export interface UpdateTaskDetailsInput {
 export class UpdateTaskDetailsUseCase {
   constructor(
     private readonly taskRepo: ITaskRepository,
-    private readonly eventPublisher: IEventPublisher,
     private readonly slaResolver: SlaStrategyResolver
   ) {}
 
@@ -81,10 +77,8 @@ export class UpdateTaskDetailsUseCase {
       now
     );
 
-    await this.taskRepo.save(task);
-
     const strategy = this.slaResolver.resolve(task.priority);
-    await this.eventPublisher.publish(buildTaskEvent('task.updated', task, strategy, now));
+    await this.taskRepo.commit(task, buildTaskEvent('task.updated', task, strategy, now));
 
     return toTaskResponseDto(task, this.slaResolver, now);
   }

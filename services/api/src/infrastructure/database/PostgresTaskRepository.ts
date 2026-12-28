@@ -1,8 +1,11 @@
 import { Pool } from 'pg';
 import { Task, TaskPriority, TaskStatus } from '../../domain/entities/Task';
+import { ConflictError } from '../../domain/errors/DomainError';
+import { TaskDomainEvent } from '../../domain/events/TaskEvents';
 import { ITaskRepository, TaskQueryFilters } from '../../domain/repositories/ITaskRepository';
 
 interface TaskRow {
+  version: number;
   id: string;
   user_id: string;
   title: string;
@@ -18,38 +21,35 @@ interface TaskRow {
 export class PostgresTaskRepository implements ITaskRepository {
   constructor(private readonly pool: Pool) {}
 
-  public async save(task: Task): Promise<void> {
-    await this.pool.query(
-      `INSERT INTO tasks (
-         id, user_id, title, description, status, priority,
-         sla_deadline, created_at, updated_at, completed_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-       ON CONFLICT (id) DO UPDATE SET
-         title = EXCLUDED.title,
-         description = EXCLUDED.description,
-         status = EXCLUDED.status,
-         priority = EXCLUDED.priority,
-         sla_deadline = EXCLUDED.sla_deadline,
-         updated_at = EXCLUDED.updated_at,
-         completed_at = EXCLUDED.completed_at`,
-      [
-        task.id,
-        task.userId,
-        task.title,
-        task.description,
-        task.status,
-        task.priority,
-        task.slaDeadline,
-        task.createdAt,
-        task.updatedAt,
-        task.completedAt
-      ]
-    );
+  public async commit(task: Task, event: TaskDomainEvent): Promise<void> {
+    // Solo las filas modificadas producen un evento; una versión obsoleta no puede recrear una tarea.
+    const params: unknown[] = [event, task.id, task.userId, task.version];
+    let mutation: string;
+    if (event.eventType === 'task.deleted') {
+      mutation = 'DELETE FROM tasks WHERE id = $2 AND user_id = $3 AND version = $4';
+    } else {
+      params.push(task.title, task.description, task.status, task.priority,
+        task.slaDeadline, task.updatedAt, task.completedAt);
+      if (event.eventType === 'task.created') {
+        params.push(task.createdAt);
+        mutation = `INSERT INTO tasks (id, user_id, version, title, description, status, priority,
+                      sla_deadline, updated_at, completed_at, created_at)
+                    VALUES ($2, $3, $4::int + 1, $5, $6, $7, $8, $9, $10, $11, $12)`;
+      } else {
+        mutation = `UPDATE tasks SET version = version + 1, title = $5, description = $6,
+                      status = $7, priority = $8, sla_deadline = $9, updated_at = $10, completed_at = $11
+                    WHERE id = $2 AND user_id = $3 AND version = $4`;
+      }
+    }
+    const result = await this.pool.query(
+      `WITH changed AS (${mutation} RETURNING id)
+       INSERT INTO outbox_events (payload) SELECT $1::jsonb FROM changed`, params);
+    if (!result.rowCount) throw new ConflictError('La tarea cambió. Actualiza la lista.');
   }
 
   public async findById(id: string): Promise<Task | null> {
     const result = await this.pool.query<TaskRow>(
-      `SELECT id, user_id, title, description, status, priority,
+      `SELECT id, version, user_id, title, description, status, priority,
               sla_deadline, created_at, updated_at, completed_at
        FROM tasks
        WHERE id = $1
@@ -75,7 +75,7 @@ export class PostgresTaskRepository implements ITaskRepository {
     }
 
     const result = await this.pool.query<TaskRow>(
-      `SELECT id, user_id, title, description, status, priority,
+      `SELECT id, version, user_id, title, description, status, priority,
               sla_deadline, created_at, updated_at, completed_at
        FROM tasks
        WHERE ${conditions.join(' AND ')}
@@ -86,12 +86,9 @@ export class PostgresTaskRepository implements ITaskRepository {
     return result.rows.map((row) => this.mapRow(row));
   }
 
-  public async deleteById(id: string): Promise<void> {
-    await this.pool.query('DELETE FROM tasks WHERE id = $1', [id]);
-  }
-
   private mapRow(row: TaskRow): Task {
     return Task.rehydrate({
+      version: row.version,
       id: row.id,
       userId: row.user_id,
       title: row.title,

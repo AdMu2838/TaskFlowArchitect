@@ -1,5 +1,4 @@
 import { NotFoundError } from '../../../domain/errors/DomainError';
-import { IEventPublisher } from '../../../domain/repositories/IEventPublisher';
 import { ITaskRepository } from '../../../domain/repositories/ITaskRepository';
 import { buildTaskEvent } from '../../dtos/TaskMapper';
 import { SlaStrategyResolver } from '../../strategies/SlaPolicyStrategy';
@@ -7,7 +6,6 @@ import { SlaStrategyResolver } from '../../strategies/SlaPolicyStrategy';
 export class DeleteTaskUseCase {
   constructor(
     private readonly taskRepo: ITaskRepository,
-    private readonly eventPublisher: IEventPublisher,
     private readonly slaResolver: SlaStrategyResolver
   ) {}
 
@@ -18,9 +16,7 @@ export class DeleteTaskUseCase {
     }
 
     task.ensureOwnedBy(userId);
-    await this.taskRepo.deleteById(taskId);
-
     const strategy = this.slaResolver.resolve(task.priority);
-    await this.eventPublisher.publish(buildTaskEvent('task.deleted', task, strategy, now));
+    await this.taskRepo.commit(task, buildTaskEvent('task.deleted', task, strategy, now));
   }
 }

@@ -3,13 +3,11 @@ import { SlaStrategyResolver } from '../src/application/strategies/SlaPolicyStra
 import { CreateTaskUseCase } from '../src/application/use-cases/tasks/CreateTask';
 import { DeleteTaskUseCase } from '../src/application/use-cases/tasks/DeleteTask';
 import { UpdateTaskStatusUseCase } from '../src/application/use-cases/tasks/UpdateTask';
-import { ForbiddenError } from '../src/domain/errors/DomainError';
+import { ConflictError, ForbiddenError } from '../src/domain/errors/DomainError';
 import { InMemoryTaskRepository } from '../src/infrastructure/database/InMemoryRepositories';
-import { InMemoryEventPublisher } from '../src/infrastructure/messaging/EventPublishers';
 
 describe('Task Use Cases & Domain Event Emission', () => {
   let taskRepo: InMemoryTaskRepository;
-  let publisher: InMemoryEventPublisher;
   let resolver: SlaStrategyResolver;
   let createTask: CreateTaskUseCase;
   let updateStatus: UpdateTaskStatusUseCase;
@@ -17,11 +15,10 @@ describe('Task Use Cases & Domain Event Emission', () => {
 
   beforeEach(() => {
     taskRepo = new InMemoryTaskRepository();
-    publisher = new InMemoryEventPublisher();
     resolver = new SlaStrategyResolver();
-    createTask = new CreateTaskUseCase(taskRepo, publisher, resolver);
-    updateStatus = new UpdateTaskStatusUseCase(taskRepo, publisher, resolver);
-    deleteTask = new DeleteTaskUseCase(taskRepo, publisher, resolver);
+    createTask = new CreateTaskUseCase(taskRepo, resolver);
+    updateStatus = new UpdateTaskStatusUseCase(taskRepo, resolver);
+    deleteTask = new DeleteTaskUseCase(taskRepo, resolver);
   });
 
   it('persiste tarea y publica evento task.created con metadatos de enrutamiento', async () => {
@@ -34,9 +31,9 @@ describe('Task Use Cases & Domain Event Emission', () => {
 
     expect(created.priority).toBe('critical');
     expect(created.notificationChannel).toBe('webhook-urgent');
-    expect(publisher.events).toHaveLength(1);
-    expect(publisher.events[0]?.eventType).toBe('task.created');
-    expect(publisher.events[0]?.routing.channel).toBe('webhook-urgent');
+    expect(taskRepo.events).toHaveLength(1);
+    expect(taskRepo.events[0]?.eventType).toBe('task.created');
+    expect(taskRepo.events[0]?.routing.channel).toBe('webhook-urgent');
   });
 
   it('emite task.completed al completar y evita eventos duplicados si el estado no cambia', async () => {
@@ -59,9 +56,17 @@ describe('Task Use Cases & Domain Event Emission', () => {
       status: 'completed'
     });
 
-    expect(publisher.events).toHaveLength(2);
-    expect(publisher.events[1]?.eventType).toBe('task.completed');
-    expect(publisher.events[1]?.task.completedAt).not.toBeNull();
+    expect(taskRepo.events).toHaveLength(2);
+    expect(taskRepo.events[1]?.eventType).toBe('task.completed');
+    expect(taskRepo.events[1]?.task.completedAt).not.toBeNull();
+  });
+
+  it('rechaza una escritura concurrente sin registrar otro evento', async () => {
+    const { id } = await createTask.execute({ userId: 'owner', title: 'Revisar tarea' });
+    const change = () => updateStatus.execute({ taskId: id, userId: 'owner', status: 'completed' });
+    const results = await Promise.allSettled([change(), change()]);
+    expect(results.find(r => r.status === 'rejected')?.reason).toBeInstanceOf(ConflictError);
+    expect(taskRepo.events.map(e => e.task.version)).toEqual([1, 2]);
   });
 
   it('impide que otro usuario modifique o elimine una tarea ajena', async () => {

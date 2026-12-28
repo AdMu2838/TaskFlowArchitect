@@ -12,6 +12,7 @@ export const TASK_PRIORITIES = ['low', 'medium', 'high', 'critical'] as const;
 export type TaskPriority = (typeof TASK_PRIORITIES)[number];
 
 export interface TaskProps {
+  version: number;
   id: string;
   userId: string;
   title: string;
@@ -53,6 +54,7 @@ export class Task {
 
     const now = params.now ?? new Date();
     return new Task({
+      version: 0,
       id: randomUUID(),
       userId: params.userId,
       title: cleanTitle,
@@ -68,6 +70,10 @@ export class Task {
 
   public static rehydrate(props: TaskProps): Task {
     return new Task(props);
+  }
+
+  get version(): number {
+    return this.props.version;
   }
 
   get id(): string {

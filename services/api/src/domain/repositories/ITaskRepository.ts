@@ -1,4 +1,5 @@
 import { Task, TaskPriority, TaskStatus } from '../entities/Task';
+import { TaskDomainEvent } from '../events/TaskEvents';
 
 export interface TaskQueryFilters {
   status?: TaskStatus;
@@ -6,8 +7,8 @@ export interface TaskQueryFilters {
 }
 
 export interface ITaskRepository {
-  save(task: Task): Promise<void>;
+  /** La mutación y su evento se confirman en la misma transacción. */
+  commit(task: Task, event: TaskDomainEvent): Promise<void>;
   findById(id: string): Promise<Task | null>;
   findByUser(userId: string, filters?: TaskQueryFilters): Promise<Task[]>;
-  deleteById(id: string): Promise<void>;
 }

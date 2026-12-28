@@ -59,6 +59,7 @@ export function buildTaskEvent(
       slaHours: strategy.slaHours
     },
     task: {
+      version: task.version + 1,
       id: task.id,
       userId: task.userId,
       title: task.title,

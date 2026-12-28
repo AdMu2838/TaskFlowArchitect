@@ -33,9 +33,12 @@ async function bootstrap(): Promise<void> {
   const env = loadEnv();
   const pool = createPgPool(env.DATABASE_URL);
   const redis = new Redis(env.REDIS_URL, {
+    enableOfflineQueue: false,
+    commandTimeout: 3000,
     maxRetriesPerRequest: 2,
     enableReadyCheck: true
   });
+  redis.on('error', (error) => console.warn(JSON.stringify({ level: 'warn', msg: error.message })));
 
   await waitForDatabaseAndMigrate(() => runMigrations(pool));
 

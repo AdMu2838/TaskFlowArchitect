@@ -13,6 +13,7 @@ export type NotificationChannel =
   | 'daily-digest';
 
 export interface TaskEventSnapshot {
+  version: number;
   id: string;
   userId: string;
   title: string;

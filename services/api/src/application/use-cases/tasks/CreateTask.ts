@@ -1,5 +1,4 @@
 import { Task, TaskPriority } from '../../../domain/entities/Task';
-import { IEventPublisher } from '../../../domain/repositories/IEventPublisher';
 import { ITaskRepository } from '../../../domain/repositories/ITaskRepository';
 import { buildTaskEvent, TaskResponseDto, toTaskResponseDto } from '../../dtos/TaskMapper';
 import { SlaStrategyResolver } from '../../strategies/SlaPolicyStrategy';
@@ -15,7 +14,6 @@ export interface CreateTaskInput {
 export class CreateTaskUseCase {
   constructor(
     private readonly taskRepo: ITaskRepository,
-    private readonly eventPublisher: IEventPublisher,
     private readonly slaResolver: SlaStrategyResolver
   ) {}
 
@@ -34,10 +32,7 @@ export class CreateTaskUseCase {
       now
     });
 
-    await this.taskRepo.save(task);
-
-    const event = buildTaskEvent('task.created', task, strategy, now);
-    await this.eventPublisher.publish(event);
+    await this.taskRepo.commit(task, buildTaskEvent('task.created', task, strategy, now));
 
     return toTaskResponseDto(task, this.slaResolver, now);
   }
