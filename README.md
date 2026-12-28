@@ -2,19 +2,47 @@
 
 Gestión de tareas con reportes por usuario y notificaciones simuladas. La API guarda la tarea y su evento en PostgreSQL en una sola operación. Un worker procesa los eventos de Redis Streams y calcula las métricas sin consultar las tablas de la API.
 
-[Inicio](#inicio) · [Arquitectura](#arquitectura) · [Decisiones](#decisiones-de-diseño) · [Pruebas](#pruebas) · [AWS](docs/aws-production-architecture.md)
+[Inicio](#inicio) · [Scripts de Linux](#scripts-de-linux) · [Arquitectura](#arquitectura) · [Decisiones](#decisiones-de-diseño) · [Pruebas](#pruebas) · [AWS](docs/aws-production-architecture.md)
 
 ## Inicio
 
-Desde la raíz del repositorio, con Docker y Docker Compose v2 o posterior:
+Para probar la aplicación, solo necesitás Docker y Docker Compose v2 o posterior. Ejecutá desde la raíz del repositorio:
 
 ```bash
 docker compose up --build
 ```
 
-Abrí **[localhost:8080](http://localhost:8080)** cuando el gateway esté listo. No hace falta copiar `.env`, instalar dependencias locales ni tener una cuenta de AWS. `init-secrets` genera las claves en el primer arranque y termina con código 0. Es normal que ese contenedor quede detenido.
+Abrí **[localhost:8080](http://localhost:8080)** cuando el gateway esté listo. No hace falta ejecutar los scripts, crear `.env` ni tener una cuenta de AWS. El contenedor `init-secrets` genera las claves en el primer arranque y termina con código 0.
 
-### Demo en dos minutos
+## Scripts de Linux
+
+Ejecutá los comandos desde la raíz del repositorio con Bash. Elegí según lo que quieras hacer:
+
+| Objetivo | Comando | Qué cambia |
+| --- | --- | --- |
+| [Preparar una instalación nueva](#preparar-el-entorno-local) | `./scripts/setup.sh init` | Crea `.env` o ajusta sus permisos. |
+| [Comprobar la configuración](#preparar-el-entorno-local) | `./scripts/setup.sh validate` | Usa un contenedor temporal para comprobar Nginx y valida Compose. |
+| [Simular la instalación en un servidor](#aprovisionamiento-de-un-servidor-linux) | `./scripts/setup.sh provision-host --dry-run` | Muestra las acciones previstas sin aplicarlas. |
+| [Instalar en un servidor dedicado](#aprovisionamiento-de-un-servidor-linux) | `sudo ./scripts/setup.sh provision-host` | Modifica el sistema y habilita el servicio de TaskFlow. |
+| [Probar la aplicación completa](#pruebas-de-integración) | `bash scripts/integration.sh` | Crea un entorno temporal, ejecuta las pruebas y lo elimina al salir. |
+
+### Preparar el entorno local
+
+[`scripts/setup.sh`](scripts/setup.sh) permite preparar las claves en un archivo `.env` **antes del primer arranque**. Si ya arrancaste con Docker sin `.env`, omití `init`: generar claves distintas de las guardadas en los volúmenes impediría el siguiente arranque.
+
+```bash
+./scripts/setup.sh init
+./scripts/setup.sh validate
+docker compose up --build
+```
+
+1. **`init`** es la acción predeterminada si ejecutás `./scripts/setup.sh` sin argumentos. Copia la plantilla [`.env.example`](.env.example) y genera una contraseña para PostgreSQL y una clave JWT. Si `.env` ya existe, conserva su contenido. En ambos casos aplica permisos `0600` (solo el propietario puede leer y escribir). Detecta Docker o Podman y, si está disponible `ss`, avisa si los puertos `8080`, `3000` u `8000` están ocupados.
+2. **`validate`** ejecuta `nginx -t` en un contenedor temporal y `docker compose config -q` para verificar la configuración de Compose. Podés usarlo sin ejecutar `init`. Con Docker y Compose disponibles, buscá `test is successful` y `docker-compose.yml valido` en la salida. Si falta alguna herramienta, el script puede omitir la comprobación correspondiente.
+3. **`docker compose up --build`** construye las imágenes y arranca la aplicación. Los dos comandos anteriores solo preparan y comprueban el entorno.
+
+## Demo en dos minutos
+
+Con la aplicación en marcha, abrí **[localhost:8080](http://localhost:8080)**.
 
 1. Creá una cuenta con tu correo y una contraseña de al menos ocho caracteres.
 2. Creá dos tareas. Asigná prioridad **Crítica** a una y **Media** a la otra.
@@ -106,12 +134,28 @@ La API separa `domain`, `application`, `infrastructure` y `presentation`. El dom
 - La API valida entradas con Zod y almacena contraseñas con bcrypt. La API y el worker validan JWT `HS256` y usan `sub` para limitar las consultas por usuario. El token dura 8 horas por defecto y el cliente lo conserva en `localStorage`.
 - [Nginx](infra/nginx/nginx.conf) limita autenticación a 15 peticiones/minuto por IP y tráfico general a 30/segundo, con ráfagas configuradas. Los tres servicios de aplicación se ejecutan sin privilegios de root.
 
-| Comando opcional | Función |
-| --- | --- |
-| `./scripts/setup.sh init` | Antes del primer arranque, crea `.env` con secretos aleatorios y permisos `0600`. Respeta un archivo existente. |
-| `./scripts/setup.sh validate` | Comprueba Nginx en un contenedor y valida Compose. |
-| `./scripts/setup.sh provision-host --dry-run` | Simula el aprovisionamiento del host sin cambios. |
-| `sudo ./scripts/setup.sh provision-host` | Solo en un host Linux dedicado con Docker, systemd y logrotate. Instala el proyecto en `/opt/taskflow`, preserva el `.env` de destino, configura permisos y habilita `taskflow.service`. Para iniciarlo: `sudo systemctl start taskflow`. |
+### Aprovisionamiento de un servidor Linux
+
+El modo `provision-host` de [`scripts/setup.sh`](scripts/setup.sh) prepara un servidor Linux dedicado. Requiere Docker, Docker Compose, systemd y logrotate ya instalados. Para revisar las acciones sin permisos de administrador ni cambios en el sistema, ejecutá:
+
+```bash
+./scripts/setup.sh provision-host --dry-run
+```
+
+La simulación muestra las acciones con el prefijo `[DRY-RUN]`. Al ejecutar el modo real con `sudo`, el script:
+
+1. Crea el grupo y el usuario de sistema `taskflow` si faltan. El usuario nuevo no tiene acceso a una consola interactiva.
+2. Instala Compose, los servicios, los scripts y Nginx en `/opt/taskflow`. El directorio pertenece a `root:taskflow` y tiene permisos `0750`. Copia el `.env` de origen solo si existe y el destino aún no tiene uno.
+3. Crea `/var/log/taskflow` y configura logrotate para rotar a diario los archivos `*.log` de ese directorio, comprimirlos y conservar 14 rotaciones. Los logs de los contenedores se consultan con `docker compose logs` desde `/opt/taskflow`.
+4. Instala y habilita `taskflow.service` para los próximos arranques. La unidad ejecuta Compose en `/opt/taskflow` al iniciar o detener el servicio.
+
+Para aplicar los cambios, iniciar el servicio por primera vez y comprobar su estado:
+
+```bash
+sudo ./scripts/setup.sh provision-host
+sudo systemctl start taskflow
+sudo systemctl status taskflow
+```
 
 ## Pruebas
 
@@ -134,16 +178,28 @@ npm --prefix services/web ci
 npm --prefix services/web run typecheck
 ```
 
-Para la prueba integral en Linux con Docker y Chromium:
+### Pruebas de integración
+
+[`scripts/integration.sh`](scripts/integration.sh) prueba los tres servicios juntos en Linux. Necesitás Bash, Docker con Compose, Node.js 22, npm y Chromium. El script arranca su propia instancia de TaskFlow. Para ejecutarlo desde cero:
 
 ```bash
 cd services/web
+npm ci
 npx playwright install --with-deps chromium
 cd ../..
 bash scripts/integration.sh
 ```
 
-Si ya tenés Chromium instalado, podés omitir su instalación y usar `CHROMIUM_PATH=/usr/bin/chromium bash scripts/integration.sh`. El script crea un proyecto Compose aislado con puertos dinámicos. Prueba el navegador, dos cuentas, registros concurrentes, la caída de Redis, mensajes huérfanos, la cola de errores y la persistencia tras recrear contenedores. Al terminar elimina los recursos de ese proyecto de prueba.
+Si ya tenés Chromium y las dependencias de `services/web` instaladas, podés ejecutar directamente `CHROMIUM_PATH=/usr/bin/chromium bash scripts/integration.sh`. Ajustá la ruta al ejecutable de tu equipo.
+
+**Qué ocurre durante la ejecución:**
+
+1. Crea un proyecto Compose con nombre único `taskflow-test-…`, puertos dinámicos y volúmenes propios. Ignora el `.env` local y reduce a un segundo el tiempo de espera para recuperar mensajes pendientes.
+2. Construye las imágenes, arranca los contenedores y espera hasta 180 segundos a que los servicios estén listos. Después detecta el puerto del gateway y ejecuta [tres pruebas de Playwright](services/web/tests/stack.spec.ts).
+3. Comprueba el registro, la recuperación ante un error de formulario, la gestión de tareas, la descarga del CSV y el aislamiento entre sesiones. **Detiene Redis y el worker del entorno de prueba** para verificar que se recuperan los eventos pendientes. También comprueba la cola de mensajes inválidos y la persistencia al recrear contenedores.
+4. Al salir, incluso si falla una prueba, elimina los contenedores, las redes y los volúmenes del proyecto temporal. Los datos del entorno de desarrollo se conservan.
+
+**Resultado esperado:** Playwright muestra `3 passed`. Si falla, el script devuelve un código distinto de cero y muestra las últimas 25 líneas de logs de la API, el worker y el gateway antes de limpiar el entorno.
 
 ## Producción en AWS
 
