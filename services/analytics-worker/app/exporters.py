@@ -42,10 +42,10 @@ class CsvReportExporter(ReportExporter):
         writer.writerow(["cancelled_tasks", summary["cancelledTasks"]])
         writer.writerow(["completion_rate_percent", summary["completionRatePercent"]])
         writer.writerow(
-            ["average_resolution_seconds", summary["averageResolutionSeconds"] or ""]
+            ["average_resolution_seconds", summary["averageResolutionSeconds"]]
         )
         writer.writerow(
-            ["sla_compliance_rate_percent", summary["slaComplianceRatePercent"] or ""]
+            ["sla_compliance_rate_percent", summary["slaComplianceRatePercent"]]
         )
         writer.writerow([])
 
@@ -65,7 +65,7 @@ class CsvReportExporter(ReportExporter):
             writer.writerow(
                 [
                     task["taskId"],
-                    task["title"],
+                    "'" + task["title"] if task["title"].startswith(("=", "+", "-", "@")) else task["title"],
                     task["status"],
                     task["priority"],
                     task["createdAt"],

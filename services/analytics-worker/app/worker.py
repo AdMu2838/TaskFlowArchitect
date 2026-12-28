@@ -3,7 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from typing import Any
+from typing import Any, Literal
+from pydantic import AwareDatetime, BaseModel, Field, ValidationError
 import redis.asyncio as aioredis
 from redis.exceptions import ResponseError
 
@@ -11,6 +12,26 @@ from .config import Settings
 from .store import AnalyticsStore
 
 logger = logging.getLogger("taskflow.worker")
+
+
+class TaskSnapshot(BaseModel):
+    id: str
+    userId: str
+    title: str
+    status: Literal["pending", "in_progress", "completed", "cancelled"]
+    priority: Literal["low", "medium", "high", "critical"]
+    createdAt: AwareDatetime
+    updatedAt: AwareDatetime
+    slaDeadline: AwareDatetime
+    completedAt: AwareDatetime | None
+    version: int = Field(default=0, ge=0)
+
+
+class TaskEvent(BaseModel):
+    eventId: str = Field(min_length=1)
+    eventType: Literal["task.created", "task.completed", "task.updated", "task.deleted"]
+    task: TaskSnapshot
+    routing: dict[str, str | int] = Field(default_factory=dict)
 
 
 class RedisStreamConsumer:
@@ -25,6 +46,7 @@ class RedisStreamConsumer:
         self._stream_key = settings.redis_stream_key
         self._group = settings.redis_consumer_group
         self._consumer = settings.redis_consumer_name
+        self._idle_ms = settings.claim_idle_ms
         self._running = False
         self._task: asyncio.Task[None] | None = None
 
@@ -59,14 +81,22 @@ class RedisStreamConsumer:
                 pass
 
     async def _consume_loop(self) -> None:
-        # Procesar primero mensajes pendientes sin ACK antes de leer nuevos ('>')
-        await self._read_batch("0", block_ms=None)
-
+        cursor = "0-0"
         while self._running:
             try:
-                await self._read_batch(">", block_ms=2000)
+                cursor, claimed, _ = await self._redis.xautoclaim(
+                    self._stream_key, self._group, self._consumer, self._idle_ms,
+                    start_id=cursor, count=25,
+                )
+                for entry_id, fields in claimed:
+                    await self._handle_entry(entry_id, fields)
+                await self._read_batch(100 if cursor != "0-0" else 1000)
             except asyncio.CancelledError:
                 break
+            except ResponseError as exc:
+                if "NOGROUP" not in str(exc):
+                    raise
+                await self.ensure_consumer_group()
             except Exception as exc:  # noqa: BLE001
                 logger.error(
                     json.dumps(
@@ -79,11 +109,11 @@ class RedisStreamConsumer:
                 )
                 await asyncio.sleep(2.0)
 
-    async def _read_batch(self, stream_id: str, block_ms: int | None) -> None:
+    async def _read_batch(self, block_ms: int) -> None:
         response = await self._redis.xreadgroup(
             groupname=self._group,
             consumername=self._consumer,
-            streams={self._stream_key: stream_id},
+            streams={self._stream_key: ">"},
             count=25,
             block=block_ms,
         )
@@ -95,10 +125,20 @@ class RedisStreamConsumer:
                 await self._handle_entry(entry_id, fields)
 
     async def _handle_entry(self, entry_id: str, fields: dict[str, Any]) -> None:
-        raw_payload = fields.get("payload")
-        if raw_payload:
-            event = json.loads(raw_payload)
-            notification = self._store.apply_event(event)
+        raw_payload = fields.get("payload", "")
+        pipe = self._redis.pipeline(transaction=True)
+        try:
+            event = TaskEvent.model_validate_json(raw_payload)
+        except ValidationError:
+            pending = await self._redis.xpending_range(
+                self._stream_key, self._group, entry_id, entry_id, 1
+            )
+            if not pending or pending[0]["times_delivered"] < 3:
+                return
+            logger.error("Evento inválido enviado a DLQ: %s", entry_id)
+            pipe.xadd(f"{self._stream_key}:dlq", {"source_id": entry_id, "payload": raw_payload})
+        else:
+            notification = self._store.apply_event(event.model_dump(mode="json"))
             if notification:
                 logger.info(
                     json.dumps(
@@ -109,9 +149,11 @@ class RedisStreamConsumer:
                             "channel": notification["channel"],
                             "eventType": notification["eventType"],
                             "taskId": notification["taskId"],
-                            "message": notification["message"],
                         },
                         ensure_ascii=False,
                     )
                 )
-        await self._redis.xack(self._stream_key, self._group, entry_id)
+        # Solo hay un grupo: retirar el mensaje después de persistir o enviarlo a la DLQ.
+        pipe.xack(self._stream_key, self._group, entry_id)
+        pipe.xdel(self._stream_key, entry_id)
+        await pipe.execute()

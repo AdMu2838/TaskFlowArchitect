@@ -2,9 +2,13 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 import logging
+import os
+import asyncio
+from uuid import uuid4
 from typing import Literal
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from redis.exceptions import RedisError
 import redis.asyncio as aioredis
 
 from .auth import AuthenticatedUser, get_current_user
@@ -21,7 +25,7 @@ def create_app(
     custom_store: AnalyticsStore | None = None,
     enable_worker: bool = True,
 ) -> FastAPI:
-    settings = custom_settings or Settings()
+    settings = custom_settings or Settings(_secrets_dir=os.getenv("SECRETS_DIR"))
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -30,6 +34,9 @@ def create_app(
         app.state.store = store
         app.state.redis = None
         app.state.consumer = None
+        if settings.reports_s3_bucket:
+            import boto3
+            app.state.s3 = boto3.client("s3")
 
         if enable_worker:
             redis_client = aioredis.from_url(settings.redis_url, decode_responses=True)
@@ -64,21 +71,29 @@ def create_app(
     )
 
     @app.get("/analytics/health")
-    async def health(request: Request):
+    async def health(request: Request, response: Response):
         store: AnalyticsStore = request.app.state.store
         redis_client: aioredis.Redis | None = request.app.state.redis
         consumer: RedisStreamConsumer | None = request.app.state.consumer
 
         redis_status = "disabled"
         if redis_client is not None:
-            pong = await redis_client.ping()
-            redis_status = "up" if pong else "down"
+            try:
+                redis_status = "up" if await redis_client.ping() else "down"
+            except RedisError:
+                redis_status = "down"
 
+        sqlite_ok = store.ping()
+        healthy = sqlite_ok and (not enable_worker or (
+            redis_status == "up" and consumer is not None and consumer.is_running
+        ))
+        if not healthy:
+            response.status_code = 503
         return {
             "service": "taskflow-analytics-worker",
-            "status": "ok" if store.ping() else "degraded",
+            "status": "ok" if healthy else "degraded",
             "dependencies": {
-                "sqlite": "up" if store.ping() else "down",
+                "sqlite": "up" if sqlite_ok else "down",
                 "redis": redis_status,
                 "consumerRunning": consumer.is_running if consumer else False,
             },
@@ -98,16 +113,24 @@ def create_app(
         store: AnalyticsStore = request.app.state.store
         report_data = store.build_user_metrics(user.user_id)
 
-        if format == "json":
-            return report_data
-
-        csv_body = exporter.export(report_data)
+        body = exporter.export(report_data)
+        if request.method == "POST" and settings.reports_s3_bucket:
+            from botocore.exceptions import BotoCoreError, ClientError
+            try:
+                await asyncio.to_thread(
+                    request.app.state.s3.put_object,
+                    Bucket=settings.reports_s3_bucket,
+                    Key=f"reports/{user.user_id}/{uuid4()}.{exporter.file_extension}",
+                    Body=body.encode("utf-8"),
+                    ContentType=exporter.content_type,
+                )
+            except (ClientError, BotoCoreError) as exc:
+                raise HTTPException(status_code=503, detail="No se pudo archivar el reporte") from exc
         return Response(
-            content=csv_body,
+            content=body,
             media_type=exporter.content_type,
-            headers={
-                "Content-Disposition": 'attachment; filename="taskflow-report.csv"'
-            },
+            headers={"Content-Disposition": 'attachment; filename="taskflow-report.csv"'}
+            if format == "csv" else {},
         )
 
     @app.get("/analytics/notifications")

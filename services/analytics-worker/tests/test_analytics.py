@@ -1,12 +1,15 @@
+import secrets
+from unittest.mock import patch
 import jwt
 from fastapi.testclient import TestClient
 
 from app.config import Settings
 from app.main import create_app
 from app.store import AnalyticsStore
+from app.exporters import CsvReportExporter
 
 
-TEST_SECRET = "test-secret-with-at-least-32-characters-length"
+TEST_SECRET = secrets.token_hex(32)
 
 
 def _make_token(user_id: str = "user-123", email: str = "dev@limasoft.pe") -> str:
@@ -149,3 +152,46 @@ def test_http_reports_json_csv_and_jwt_isolation():
         assert res_b.json()["summary"]["totalTasks"] == 0
 
     store.close()
+
+
+def test_csv_preserves_zero_and_escapes_spreadsheet_formulas():
+    store = AnalyticsStore(":memory:")
+    event = _sample_event("e1", "task.completed", status="completed",
+                          completed_at="2026-06-01T10:00:00+00:00")
+    event["task"]["slaDeadline"] = "2026-06-01T09:00:00+00:00"
+    event["task"]["title"] = "=1+1"
+    store.apply_event(event)
+    csv = CsvReportExporter().export(store.build_user_metrics("user-123"))
+    assert "average_resolution_seconds,0.0" in csv
+    assert "sla_compliance_rate_percent,0.0" in csv
+    assert "'=1+1" in csv
+    store.close()
+
+
+def test_delayed_events_cannot_overwrite_or_revive_a_deleted_task():
+    store = AnalyticsStore(":memory:")
+    for version, kind in [(3, "task.deleted"), (2, "task.updated"), (1, "task.created")]:
+        event = _sample_event(str(version), kind)
+        event["task"]["version"] = version
+        store.apply_event(event)
+    report = store.build_user_metrics("user-123")
+    assert report["summary"]["totalTasks"] == 0
+    assert not report["recentNotifications"]
+    store.close()
+
+
+def test_archives_only_explicit_reports_for_authenticated_user():
+    settings = Settings(REDIS_URL="redis://localhost", JWT_SECRET=TEST_SECRET,
+                        ANALYTICS_DB_PATH=":memory:", REPORTS_S3_BUCKET="test-bucket")
+    headers = {"Authorization": f"Bearer {_make_token()}"}
+    with patch("boto3.client") as client, TestClient(create_app(settings, enable_worker=False)) as http:
+        assert http.get("/analytics/reports", headers=headers).status_code == 200
+        assert http.post("/analytics/reports").status_code == 401
+        put = client.return_value.put_object
+        put.assert_not_called()
+        response = http.post("/analytics/reports?format=csv", headers=headers)
+        assert response.status_code == 200
+        put.assert_called_once()
+        args = put.call_args.kwargs
+        assert args["Key"].startswith("reports/user-123/") and args["Key"].endswith(".csv")
+        assert args["Bucket"] == "test-bucket" and args["Body"] == response.content

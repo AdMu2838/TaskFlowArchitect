@@ -50,6 +50,11 @@ class AnalyticsStore:
 
                 CREATE INDEX IF NOT EXISTS idx_proj_user ON task_projections(user_id);
 
+                CREATE TABLE IF NOT EXISTS task_versions (
+                    task_id TEXT PRIMARY KEY,
+                    version INTEGER NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS notifications (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     event_id TEXT NOT NULL UNIQUE,
@@ -88,6 +93,18 @@ class AnalyticsStore:
                 "INSERT INTO processed_events (event_id, event_type, processed_at) VALUES (?, ?, ?)",
                 (event_id, event_type, now_iso),
             )
+
+            # La versión sobrevive al borrado para que un reintento tardío no recree la tarea.
+            version = task.get("version", 0)
+            previous = self._conn.execute(
+                "SELECT version FROM task_versions WHERE task_id = ?", (task["id"],)
+            ).fetchone()
+            if previous and previous["version"] >= version:
+                return None
+            if version:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO task_versions VALUES (?, ?)", (task["id"], version)
+                )
 
             if event_type == "task.deleted":
                 self._conn.execute(
