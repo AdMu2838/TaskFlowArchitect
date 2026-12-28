@@ -1,6 +1,7 @@
 import { Pool } from 'pg';
 import { User } from '../../domain/entities/User';
 import { IUserRepository } from '../../domain/repositories/IUserRepository';
+import { ConflictError } from '../../domain/errors/DomainError';
 
 interface UserRow {
   id: string;
@@ -14,15 +15,13 @@ export class PostgresUserRepository implements IUserRepository {
   constructor(private readonly pool: Pool) {}
 
   public async save(user: User): Promise<void> {
-    await this.pool.query(
+    const result = await this.pool.query(
       `INSERT INTO users (id, email, name, password_hash, created_at)
        VALUES ($1, $2, $3, $4, $5)
-       ON CONFLICT (id) DO UPDATE SET
-         email = EXCLUDED.email,
-         name = EXCLUDED.name,
-         password_hash = EXCLUDED.password_hash`,
+       ON CONFLICT (email) DO NOTHING`,
       [user.id, user.email, user.name, user.passwordHash, user.createdAt]
     );
+    if (!result.rowCount) throw new ConflictError('Ya existe una cuenta registrada con ese correo');
   }
 
   public async findByEmail(email: string): Promise<User | null> {

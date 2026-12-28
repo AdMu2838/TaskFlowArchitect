@@ -5,7 +5,7 @@ import { AppContainer } from '../../infrastructure/container/AppContainerFactory
 import { createAuthMiddleware } from '../middlewares/authMiddleware';
 
 const registerSchema = z.object({
-  email: z.string().email('Correo electronico invalido'),
+  email: z.string().email('Correo electronico invalido').max(255),
   name: z.string().trim().min(2, 'Minimo 2 caracteres').max(120),
   password: z.string().min(8, 'Minimo 8 caracteres').max(128)
 });

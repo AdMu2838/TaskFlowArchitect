@@ -17,6 +17,16 @@ export function errorHandler(
   res: Response,
   _next: NextFunction
 ): void {
+  if (err instanceof Error && 'type' in err) {
+    if (err.type === 'entity.parse.failed') {
+      res.status(400).json({ error: { code: 'INVALID_JSON', message: 'JSON inválido' } });
+      return;
+    }
+    if (err.type === 'entity.too.large') {
+      res.status(413).json({ error: { code: 'PAYLOAD_TOO_LARGE', message: 'El límite es 100 KB' } });
+      return;
+    }
+  }
   if (err instanceof ZodError) {
     res.status(400).json({
       error: {

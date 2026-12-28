@@ -1,13 +1,15 @@
+import { randomBytes } from 'node:crypto';
 import request from 'supertest';
 import { describe, expect, it } from 'vitest';
 import { AppContainerFactory } from '../src/infrastructure/container/AppContainerFactory';
 import { createHttpApp } from '../src/presentation/app';
 
 describe('HTTP API Contract (Auth JWT + Tasks CRUD)', () => {
-  const createTestServer = () => {
+  const createTestServer = (jwtExpiresIn = '1h') => {
     const container = AppContainerFactory.create({
       mode: 'memory',
-      jwtSecret: 'test-secret-with-at-least-32-characters-length',
+      jwtSecret: randomBytes(32).toString('hex'),
+      jwtExpiresIn,
       bcryptRounds: 4
     });
     return createHttpApp(container);
@@ -21,20 +23,25 @@ describe('HTTP API Contract (Auth JWT + Tasks CRUD)', () => {
     expect(unauth.status).toBe(401);
 
     // 2. Registro de usuario
-    const reg = await request(app).post('/api/auth/register').send({
+    const credentials = {
       email: 'arquitecto@limasoft.pe',
       name: 'Agustin',
-      password: 'PasswordSegura123'
-    });
+      password: randomBytes(16).toString('hex')
+    };
+    const reg = await request(app).post('/api/auth/register').send(credentials);
     expect(reg.status).toBe(201);
     expect(reg.body.token).toBeTypeOf('string');
-    const token = reg.body.token as string;
+    await request(app).post('/api/auth/login').send({ ...credentials, password: 'incorrecta' }).expect(401);
+    const login = await request(app).post('/api/auth/login').send(credentials).expect(200);
+    const token = login.body.token as string;
+    const me = await request(app).get('/api/auth/me').set('Authorization', `Bearer ${token}`).expect(200);
+    expect(me.body.user.id).toBe(reg.body.user.id);
+    expect(me.body.user).not.toHaveProperty('passwordHash');
 
     // 3. Conflicto por correo duplicado
     const dup = await request(app).post('/api/auth/register').send({
-      email: 'ARQUITECTO@limasoft.pe',
-      name: 'Agustin',
-      password: 'PasswordSegura123'
+      ...credentials,
+      email: 'ARQUITECTO@limasoft.pe'
     });
     expect(dup.status).toBe(409);
 
@@ -49,6 +56,10 @@ describe('HTTP API Contract (Auth JWT + Tasks CRUD)', () => {
       });
     expect(createRes.status).toBe(201);
     const taskId = createRes.body.data.id as string;
+    const details = await request(app).patch(`/api/tasks/${taskId}`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ title: 'Despliegue', description: 'Revisado' }).expect(200);
+    expect(details.body.data).toMatchObject({ title: 'Despliegue', description: 'Revisado' });
 
     // 5. Filtrar listado
     const listRes = await request(app)
@@ -75,5 +86,39 @@ describe('HTTP API Contract (Auth JWT + Tasks CRUD)', () => {
       .delete(`/api/tasks/${taskId}`)
       .set('Authorization', `Bearer ${token}`);
     expect(delRes.status).toBe(204);
+  });
+
+  it('rechaza tokens inválidos y expirados', async () => {
+    const app = createTestServer('-1s');
+    const reg = await request(app).post('/api/auth/register')
+      .send({ email: 'test@example.org', name: 'Test', password: randomBytes(16).toString('hex') }).expect(201);
+    for (const token of [reg.body.token, 'invalid']) {
+      await request(app).get('/api/tasks').set('Authorization', `Bearer ${token}`).expect(401);
+    }
+  });
+
+  it('aísla la lista, la lectura y las mutaciones de dos cuentas', async () => {
+    const app = createTestServer();
+    const register = async (name: string) => {
+      const result = await request(app).post('/api/auth/register')
+        .send({ name, email: `${name}@example.org`, password: randomBytes(16).toString('hex') }).expect(201);
+      return `Bearer ${result.body.token}`;
+    };
+    const owner = await register('uno');
+    const other = await register('dos');
+    const result = await request(app).post('/api/tasks').set('Authorization', owner)
+      .send({ title: 'Privada' }).expect(201);
+    const path = `/api/tasks/${result.body.data.id}`;
+    await request(app).get('/api/tasks').set('Authorization', other).expect(200, { data: [] });
+    await request(app).get(path).set('Authorization', other).expect(403);
+    await request(app).patch(path).set('Authorization', other).send({ title: 'Otra' }).expect(403);
+    await request(app).patch(`${path}/status`).set('Authorization', other).send({ status: 'completed' }).expect(403);
+    await request(app).delete(path).set('Authorization', other).expect(403);
+  });
+
+  it('distingue JSON mal formado de un cuerpo demasiado grande', async () => {
+    const app = createTestServer();
+    await request(app).post('/api/auth/login').type('json').send('{').expect(400);
+    await request(app).post('/api/auth/login').send({ email: 'x'.repeat(102400) }).expect(413);
   });
 });
