@@ -147,7 +147,11 @@ Si ya tenés Chromium instalado, podés omitir su instalación y usar `CHROMIUM_
 
 ## Producción en AWS
 
-El [diagrama y la guía de despliegue](docs/aws-production-architecture.md) explican cómo publicar las imágenes, configurar HTTPS y proteger los datos. [Terraform](infra/terraform/) define ALB, ECS Fargate, RDS, ElastiCache, EFS, S3, IAM, Secrets Manager y CloudWatch. El entorno local no necesita recursos de AWS.
+![Arquitectura de TaskFlow en AWS: el ALB dirige el tráfico a tres servicios en ECS Fargate. La API guarda las tareas en RDS y publica eventos en ElastiCache. El worker mantiene la vista analítica en EFS y archiva los reportes en S3.](docs/diagrams/aws-architecture.svg)
+
+[Ampliar el diagrama](docs/diagrams/aws-architecture.svg) · [Editar en draw.io](docs/diagrams/aws-architecture.drawio) · [Guía de despliegue](docs/aws-production-architecture.md)
+
+La propuesta de producción usa dos zonas de disponibilidad y los valores predeterminados de [Terraform](infra/terraform/). El entorno local no necesita recursos de AWS.
 
 ## Qué mejoraría con una semana más
 

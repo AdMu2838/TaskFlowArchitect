@@ -2,38 +2,9 @@
 
 Propuesta de producción definida en [Terraform](../infra/terraform/). El entorno local funciona sin AWS. Desplegar esta infraestructura genera costes, incluidos NAT, balanceador, cómputo y almacenamiento.
 
-```mermaid
-flowchart TB
-    Internet[Cliente HTTPS] --> ALB
-    subgraph VPC["VPC en dos zonas de disponibilidad"]
-        subgraph Public["Subredes públicas"]
-            ALB[ALB con certificado ACM]
-            NAT[NAT Gateway]
-        end
-        subgraph App["Subredes privadas · ECS Fargate"]
-            Web[Web × 2]
-            API[API × 2]
-            Worker[Worker × 1]
-        end
-        subgraph Data["Subredes privadas de datos"]
-            PG[(RDS PostgreSQL 16)]
-            Bus[(ElastiCache Redis 7)]
-            FS[(EFS · SQLite)]
-        end
-    end
-    ALB -->|"/"| Web
-    ALB -->|"/api/*"| API
-    ALB -->|"/analytics/*"| Worker
-    API -->|"SQL con TLS · 5432"| PG
-    API -->|"XADD con TLS"| Bus
-    Worker -->|"XREADGROUP y XACK con TLS"| Bus
-    Worker -->|"Punto de acceso · 2049"| FS
-    Worker -->|"PutObject: reports/*"| S3[(S3 privado)]
-    Secrets[Secrets Manager] -.-> API
-    Secrets -.-> Worker
-    App --> NAT
-    App -.-> Logs[CloudWatch]
-```
+![TaskFlow en dos zonas de disponibilidad: el ALB distribuye las solicitudes entre la web, la API y el worker en ECS Fargate. La API escribe en RDS y publica eventos en ElastiCache. El worker consume los eventos, actualiza SQLite en EFS y archiva reportes en S3.](diagrams/aws-architecture.svg)
+
+[Ampliar el diagrama](diagrams/aws-architecture.svg) · [Editar en draw.io](diagrams/aws-architecture.drawio)
 
 ## Decisiones y límites
 
