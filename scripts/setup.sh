@@ -56,14 +56,12 @@ cmd_init() {
 
         umask 077
         sed \
-            -e "s|replace_with_secure_db_password|${pg_pwd}|g" \
-            -e "s|replace_with_random_32_plus_char_jwt_secret_key|${jwt_sec}|g" \
+            -e "s|^POSTGRES_PASSWORD=.*|POSTGRES_PASSWORD=${pg_pwd}|" \
+            -e "s|^JWT_SECRET=.*|JWT_SECRET=${jwt_sec}|" \
             "${ENV_EXAMPLE}" > "${ENV_FILE}"
         chmod 600 "${ENV_FILE}"
         log_info "Archivo .env generado con secretos aleatorios y permisos 600 (solo propietario)."
     fi
-
-    chmod 750 "${PROJECT_ROOT}/scripts/setup.sh"
 
     check_port_free 8080
     check_port_free 3000
@@ -114,7 +112,21 @@ cmd_provision_host() {
     fi
 
     # 2. Jerarquia de directorios y permisos POSIX estrictos
-    run_or_echo "${dry_run}" install -d -m 0750 -o "${APP_USER}" -g "${APP_GROUP}" "${INSTALL_DIR}"
+    # systemd ejecuta Compose como root; solo root debe poder cambiar su definición.
+    run_or_echo "${dry_run}" install -d -m 0750 -o root -g "${APP_GROUP}" "${INSTALL_DIR}"
+    if [[ "${PROJECT_ROOT}" != "${INSTALL_DIR}" ]]; then
+        run_or_echo "${dry_run}" install -m 0640 "${PROJECT_ROOT}/docker-compose.yml" "${INSTALL_DIR}/"
+        if [[ -f "${ENV_FILE}" && ! -e "${INSTALL_DIR}/.env" ]]; then
+            run_or_echo "${dry_run}" install -m 0600 "${ENV_FILE}" "${INSTALL_DIR}/.env"
+        fi
+        if [[ "${dry_run}" == "true" ]]; then
+            log_info "[DRY-RUN] Copiar servicios, scripts y Nginx a ${INSTALL_DIR}"
+        else
+            tar -C "${PROJECT_ROOT}" --exclude=node_modules --exclude=.venv --exclude=dist \
+                --exclude='.env*' --exclude='*.sqlite3*' --exclude=__pycache__ \
+                -cf - services scripts infra/nginx | tar --no-same-owner -C "${INSTALL_DIR}" -xf -
+        fi
+    fi
     run_or_echo "${dry_run}" install -d -m 0750 -o "${APP_USER}" -g "${APP_GROUP}" "${LOG_DIR}"
 
     # 3. Politica de rotacion de logs (logrotate)
@@ -154,7 +166,7 @@ Wants=network-online.target
 Type=oneshot
 RemainAfterExit=yes
 WorkingDirectory=${INSTALL_DIR}
-ExecStart=/usr/bin/docker compose up -d --remove-orphans
+ExecStart=/usr/bin/docker compose up -d --build --remove-orphans
 ExecStop=/usr/bin/docker compose down
 TimeoutStartSec=300
 

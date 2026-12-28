@@ -1,13 +1,30 @@
 services:
+  init-secrets:
+    image: docker.io/library/node:22-alpine
+    user: "0:1000"
+    network_mode: none
+    environment:
+      JWT_SECRET: ${JWT_SECRET:-}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+    volumes:
+      - ./scripts/init-secrets.cjs:/init-secrets.cjs:ro
+      - db_secret:/db
+      - jwt_secret:/jwt
+    command: ["node", "/init-secrets.cjs"]
+
   postgres:
     image: docker.io/library/postgres:16-alpine
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-taskflow}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local_dev_pg_secret_2026}
+      POSTGRES_PASSWORD_FILE: /db/POSTGRES_PASSWORD
       POSTGRES_DB: ${POSTGRES_DB:-taskflow}
     volumes:
       - pg_data:/var/lib/postgresql/data
+      - db_secret:/db:ro
+    depends_on:
+      init-secrets:
+        condition: service_completed_successfully
     networks:
       - data_net
     healthcheck:
@@ -34,15 +51,20 @@ services:
     build:
       context: ./services/api
       dockerfile: Dockerfile
+      target: runner
     restart: unless-stopped
     environment:
       NODE_ENV: production
       API_PORT: 3000
-      DATABASE_URL: postgresql://${POSTGRES_USER:-taskflow}:${POSTGRES_PASSWORD:-local_dev_pg_secret_2026}@postgres:5432/${POSTGRES_DB:-taskflow}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-taskflow}@postgres:5432/${POSTGRES_DB:-taskflow}
+      POSTGRES_PASSWORD_FILE: /db/POSTGRES_PASSWORD
       REDIS_URL: redis://redis:6379
       REDIS_STREAM_KEY: ${REDIS_STREAM_KEY:-taskflow:events}
-      JWT_SECRET: ${JWT_SECRET:-local_dev_jwt_signing_key_32chars_min}
+      JWT_SECRET_FILE: /jwt/JWT_SECRET
       JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-8h}
+    volumes:
+      - db_secret:/db:ro
+      - jwt_secret:/jwt:ro
     ports:
       - "127.0.0.1:${API_PORT:-3000}:3000"
     depends_on:
@@ -58,19 +80,25 @@ services:
     build:
       context: ./services/analytics-worker
       dockerfile: Dockerfile
+      target: runner
     restart: unless-stopped
     environment:
       ANALYTICS_PORT: 8000
       REDIS_URL: redis://redis:6379
       REDIS_STREAM_KEY: ${REDIS_STREAM_KEY:-taskflow:events}
       REDIS_CONSUMER_GROUP: ${REDIS_CONSUMER_GROUP:-analytics_workers}
+      REDIS_CLAIM_IDLE_MS: ${REDIS_CLAIM_IDLE_MS:-60000}
       ANALYTICS_DB_PATH: /data/analytics.sqlite3
-      JWT_SECRET: ${JWT_SECRET:-local_dev_jwt_signing_key_32chars_min}
+      SECRETS_DIR: /jwt
+    group_add: ["1000"]
     ports:
       - "127.0.0.1:${ANALYTICS_PORT:-8000}:8000"
     volumes:
       - analytics_data:/data
+      - jwt_secret:/jwt:ro
     depends_on:
+      init-secrets:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
     networks:
@@ -89,7 +117,7 @@ services:
     image: docker.io/library/nginx:1.27-alpine
     restart: unless-stopped
     ports:
-      - "${GATEWAY_PORT:-8080}:80"
+      - "127.0.0.1:${GATEWAY_PORT:-8080}:80"
     volumes:
       - ./infra/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
     depends_on:
@@ -115,6 +143,8 @@ networks:
     internal: true
 
 volumes:
+  db_secret:
+  jwt_secret:
   pg_data:
   redis_data:
   analytics_data:
