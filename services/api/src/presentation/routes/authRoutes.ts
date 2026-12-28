@@ -1,0 +1,58 @@
+import { Router } from 'express';
+import { z } from 'zod';
+import { NotFoundError, UnauthorizedError } from '../../domain/errors/DomainError';
+import { AppContainer } from '../../infrastructure/container/AppContainerFactory';
+import { createAuthMiddleware } from '../middlewares/authMiddleware';
+
+const registerSchema = z.object({
+  email: z.string().email('Correo electronico invalido'),
+  name: z.string().trim().min(2, 'Minimo 2 caracteres').max(120),
+  password: z.string().min(8, 'Minimo 8 caracteres').max(128)
+});
+
+const loginSchema = z.object({
+  email: z.string().email('Correo electronico invalido'),
+  password: z.string().min(1, 'Contrasena requerida')
+});
+
+export function createAuthRouter(container: AppContainer): Router {
+  const router = Router();
+  const requireAuth = createAuthMiddleware(container.tokenService);
+
+  router.post('/register', async (req, res, next) => {
+    try {
+      const body = registerSchema.parse(req.body);
+      const result = await container.useCases.registerUser.execute(body);
+      res.status(201).json(result);
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post('/login', async (req, res, next) => {
+    try {
+      const body = loginSchema.parse(req.body);
+      const result = await container.useCases.loginUser.execute(body);
+      res.status(200).json(result);
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.get('/me', requireAuth, async (req, res, next) => {
+    try {
+      if (!req.user) {
+        throw new UnauthorizedError();
+      }
+      const user = await container.userRepo.findById(req.user.sub);
+      if (!user) {
+        throw new NotFoundError('Usuario');
+      }
+      res.status(200).json({ user: user.toPublic() });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  return router;
+}
