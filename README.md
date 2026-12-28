@@ -43,38 +43,22 @@ docker compose up --build
 
 ## 2. Arquitectura del Sistema
 
-El sistema separa responsabilidades operativas en tres servicios de aplicacion, un bus de eventos y un proxy inverso, segmentados en dos redes virtuales (`edge_net` para trafico HTTP y `data_net` interna sin salida ni exposicion al host para persistencia y mensajeria).
+El navegador accede a Nginx en `localhost:8080`. En la red `edge_net`, Nginx sirve el frontend a través de `/` y dirige las solicitudes de `/api/*` a la API y las de `/analytics/*` al worker.
 
-```mermaid
-flowchart LR
-    Browser["Navegador / Cliente"] -->|"HTTP :8080"| Nginx["Gateway Nginx (Rate Limit + Reverse Proxy)"]
+![Arquitectura local: la API guarda tareas en PostgreSQL y publica eventos en Redis Streams. El worker los consume y genera reportes desde SQLite.](docs/diagrams/architecture.svg)
 
-    subgraph EdgeNet["Red edge_net"]
-        Nginx -->|"/"| Web["Servicio C: Frontend (React + TypeScript)"]
-        Nginx -->|"/api/*"| API["Servicio A: API Principal (Node.js + TypeScript)"]
-        Nginx -->|"/analytics/*"| Worker["Servicio B: Analytics Worker (Python + FastAPI)"]
-    end
+[Ampliar diagrama (SVG)](docs/diagrams/architecture.svg) · [Archivo editable de draw.io](docs/diagrams/architecture.drawio)
 
-    subgraph DataNet["Red interna data_net (Aislada)"]
-        PG[("PostgreSQL 16 (Usuarios y Tareas)")]
-        Redis[("Redis 7 Streams (taskflow:events)")]
-        SQLite[("SQLite Volume (Proyeccion Analitica)")]
-    end
+Las flechas discontinuas muestran el flujo de eventos. La API y el worker también se conectan a `data_net`, la red interna de PostgreSQL y Redis. El worker guarda su base SQLite en el volumen local `analytics_data`.
 
-    API -->|"CRUD Transaccional"| PG
-    API -->|"XADD evento de dominio"| Redis
-    Redis -->|"XREADGROUP + XACK"| Worker
-    Worker -->|"Proyeccion idempotente"| SQLite
-```
+### Por qué usamos Redis Streams y una proyección propia
 
-### Por que Redis Streams + Proyeccion Propia (Database-per-Service)
+El worker mantiene su propia vista de las tareas a partir de eventos. Así puede generar reportes sin consultar las tablas de la API, y la API puede responder sin esperar a que termine el cálculo de métricas.
 
-En lugar de acoplar el Servicio B (Python) leyendo directamente las tablas SQL del Servicio A (Node.js), o usar llamadas HTTP sincronas que penalizarian la latencia del CRUD si el procesador analitico estuviera lento:
-
-1. **Desacoplamiento temporal y de esquema**: El Servicio A publica eventos inmutables (`task.created`, `task.updated`, `task.completed`, `task.deleted`) en un **Redis Stream** (`taskflow:events`) en menos de 1 ms.
-2. **Entrega confiable con Consumer Groups**: A diferencia de Redis Pub/Sub (donde los mensajes se pierden si el suscriptor se reinicia), **Redis Streams** con `XREADGROUP` y `XACK` retiene los eventos pendientes hasta que el worker Python confirma su procesamiento.
-3. **Idempotencia**: El Servicio B registra cada `eventId` procesado en su propio almacen local (`processed_events`), garantizando metricas exactas incluso ante reintentos (*at-least-once delivery*).
-4. **Aislamiento multi-usuario con JWT compartido**: Tanto el Servicio A como el Servicio B validan la firma `HS256` del JWT en la cabecera `Authorization: Bearer`, asegurando que cada usuario consulte y descargue unicamente sus propias tareas, metricas y notificaciones.
+1. **Publicación**: El Servicio A guarda el cambio en PostgreSQL y publica `task.created`, `task.updated`, `task.completed` o `task.deleted` en `taskflow:events` mediante `XADD`.
+2. **Consumo**: El worker lee los eventos con `XREADGROUP`, actualiza SQLite y confirma el procesamiento con `XACK`. El reporte puede tardar en reflejar un cambio reciente.
+3. **Idempotencia**: El worker registra cada `eventId` en `processed_events` para evitar que un reintento duplique una notificación. La [sección 7](#7-que-mejoraria-si-tuviera-una-semana-mas) describe cómo recuperar eventos ante fallos de publicación o consumo.
+4. **Aislamiento por usuario**: La API y el worker validan la firma `HS256` del JWT recibido en `Authorization: Bearer` y usan el identificador `sub` para limitar el acceso a las tareas, métricas y notificaciones de cada usuario.
 
 ---
 
