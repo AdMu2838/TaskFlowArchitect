@@ -1,6 +1,7 @@
 import cors from 'cors';
 import express, { Express } from 'express';
 import helmet from 'helmet';
+import path from 'node:path';
 import { AppContainer } from '../infrastructure/container/AppContainerFactory';
 import { errorHandler } from './middlewares/errorHandler';
 import { createAuthRouter } from './routes/authRoutes';
@@ -19,20 +20,23 @@ export function createHttpApp(container: AppContainer, corsOrigin: string = '*')
   );
   app.use(express.json({ limit: '100kb' }));
 
+  app.get('/api/openapi.yaml', (_req, res) => {
+    res.type('application/yaml').sendFile(path.resolve(__dirname, '../../openapi.yaml'));
+  });
+
   app.get('/api/health', async (_req, res) => {
     try {
       const dependencies = await container.checkHealth();
       res.status(200).json({
         service: 'taskflow-api',
-        status: 'ok',
+        status: dependencies.redis === 'degraded' ? 'degraded' : 'ok',
         dependencies,
         timestamp: new Date().toISOString()
       });
-    } catch (error) {
+    } catch {
       res.status(503).json({
         service: 'taskflow-api',
-        status: 'degraded',
-        error: error instanceof Error ? error.message : 'Healthcheck failed'
+        status: 'degraded'
       });
     }
   });

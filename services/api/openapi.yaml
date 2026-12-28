@@ -1,0 +1,236 @@
+openapi: 3.0.3
+info:
+  title: TaskFlow · API de tareas
+  version: 1.0.0
+  description: Usa el token que devuelve el registro o el inicio de sesión. La analítica tiene un contrato independiente en /analytics/openapi.json.
+servers:
+  - url: /api
+security:
+  - bearer: []
+paths:
+  /health:
+    get:
+      summary: Estado de PostgreSQL y Redis
+      security: []
+      responses:
+        '200': {description: API disponible incluso si Redis está temporalmente degradado}
+        '503': {description: PostgreSQL no disponible}
+  /auth/register:
+    post:
+      summary: Crear una cuenta y obtener un JWT
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, email, password]
+              properties:
+                name: {type: string, minLength: 2, maxLength: 120}
+                email: {type: string, format: email, maxLength: 255}
+                password: {type: string, format: password, minLength: 8, maxLength: 128}
+      responses:
+        '201': {$ref: '#/components/responses/Session'}
+        '400': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+  /auth/login:
+    post:
+      summary: Iniciar sesión
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: {type: string, format: email}
+                password: {type: string, format: password, minLength: 1}
+      responses:
+        '200': {$ref: '#/components/responses/Session'}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+  /auth/me:
+    get:
+      summary: Consultar la cuenta autenticada
+      responses:
+        '200':
+          description: Perfil sin contraseña
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user: {$ref: '#/components/schemas/User'}
+        '401': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+  /tasks:
+    get:
+      summary: Listar tareas propias por fecha de creación descendente
+      parameters:
+        - {name: status, in: query, schema: {$ref: '#/components/schemas/Status'}}
+        - {name: priority, in: query, schema: {$ref: '#/components/schemas/Priority'}}
+      responses:
+        '200':
+          description: Tareas del usuario
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: {$ref: '#/components/schemas/Task'}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+    post:
+      summary: Crear una tarea pendiente (prioridad media por defecto)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - {$ref: '#/components/schemas/Details'}
+                - {type: object, required: [title]}
+      responses:
+        '201': {$ref: '#/components/responses/Task'}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '413': {$ref: '#/components/responses/Error'}
+  /tasks/{id}:
+    parameters:
+      - {$ref: '#/components/parameters/id'}
+    get:
+      summary: Consultar una tarea
+      responses:
+        '200': {$ref: '#/components/responses/Task'}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+    patch:
+      summary: Editar título, descripción o prioridad
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Details'}
+      responses:
+        '200': {$ref: '#/components/responses/Task'}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+    delete:
+      summary: Eliminar una tarea
+      responses:
+        '204': {description: Eliminada}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+  /tasks/{id}/status:
+    parameters:
+      - {$ref: '#/components/parameters/id'}
+    patch:
+      summary: Cambiar estado
+      description: Una tarea completada solo puede reabrirse en progreso. Cancelar es definitivo. Repetir el estado actual no emite otro evento.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status: {$ref: '#/components/schemas/Status'}
+      responses:
+        '200': {$ref: '#/components/responses/Task'}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '422': {$ref: '#/components/responses/Error'}
+components:
+  securitySchemes:
+    bearer: {type: http, scheme: bearer, bearerFormat: JWT}
+  parameters:
+    id: {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+  schemas:
+    User:
+      type: object
+      required: [id, name, email, createdAt]
+      properties:
+        id: {type: string, format: uuid}
+        email: {type: string, format: email}
+        name: {type: string}
+        createdAt: {type: string, format: date-time}
+    Status: {type: string, enum: [pending, in_progress, completed, cancelled]}
+    Priority: {type: string, enum: [low, medium, high, critical]}
+    Details:
+      type: object
+      minProperties: 1
+      properties:
+        title: {type: string, minLength: 2, maxLength: 200, example: Preparar la demo}
+        description: {type: string, maxLength: 2000}
+        priority: {$ref: '#/components/schemas/Priority'}
+    Task:
+      allOf:
+        - {$ref: '#/components/schemas/Details'}
+        - type: object
+          required: [id, userId, title, description, status, priority, slaDeadline, slaStatus, notificationChannel, createdAt, updatedAt, completedAt]
+          properties:
+            id: {type: string, format: uuid}
+            userId: {type: string, format: uuid}
+            status: {$ref: '#/components/schemas/Status'}
+            slaDeadline: {type: string, format: date-time}
+            slaStatus: {type: string, enum: [on_track, at_risk, breached, completed_on_time, completed_late, cancelled]}
+            notificationChannel: {type: string}
+            createdAt: {type: string, format: date-time}
+            updatedAt: {type: string, format: date-time}
+            completedAt: {type: string, format: date-time, nullable: true}
+  responses:
+    Task:
+      description: Tarea con su plazo y estado de cumplimiento
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              data: {$ref: '#/components/schemas/Task'}
+    Session:
+      description: Sesión iniciada
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [user, token]
+            properties:
+              user: {$ref: '#/components/schemas/User'}
+              token: {type: string}
+    Error:
+      description: Datos inválidos, acceso denegado, recurso inexistente o conflicto
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error:
+                type: object
+                required: [code, message]
+                properties:
+                  code: {type: string}
+                  message: {type: string}
+                  details:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        field: {type: string}
+                        message: {type: string}
