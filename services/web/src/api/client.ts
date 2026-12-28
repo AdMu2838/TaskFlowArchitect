@@ -23,25 +23,29 @@ export class ApiClientError extends Error {
   }
 }
 
+export interface AuthRequest {
+  token: string;
+  signal: AbortSignal;
+  onUnauthorized: () => void;
+}
+
 interface RequestOptions {
   method?: 'GET' | 'POST' | 'PATCH' | 'DELETE';
-  token?: string | null;
+  auth?: AuthRequest;
   body?: unknown;
-  onUnauthorized?: () => void;
 }
 
 async function fetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
-  const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+  const signal = init.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
   try {
-    return await fetch(url, { ...init, signal: controller.signal });
-  } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') {
+    return await fetch(url, { ...init, signal });
+  } catch {
+    init.signal?.throwIfAborted();
+    if (timeout.aborted) {
       throw new ApiClientError(408, 'REQUEST_TIMEOUT', 'La solicitud excedio el tiempo limite');
     }
     throw new ApiClientError(0, 'NETWORK_ERROR', 'No se pudo conectar con el servidor');
-  } finally {
-    window.clearTimeout(timer);
   }
 }
 
@@ -78,20 +82,19 @@ async function requestJson<T>(url: string, options: RequestOptions = {}): Promis
   if (options.body !== undefined) {
     headers['Content-Type'] = 'application/json';
   }
-  if (options.token) {
-    headers.Authorization = `Bearer ${options.token}`;
+  if (options.auth) {
+    headers.Authorization = `Bearer ${options.auth.token}`;
   }
 
   const res = await fetchWithTimeout(url, {
     method: options.method ?? 'GET',
+    signal: options.auth?.signal,
     headers,
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined
   });
 
   if (!res.ok) {
-    if (res.status === 401 && options.onUnauthorized) {
-      options.onUnauthorized();
-    }
+    if (res.status === 401) options.auth?.onUnauthorized();
     throw await parseErrorResponse(res);
   }
 
@@ -118,83 +121,74 @@ export const apiClient = {
   },
 
   listTasks(
-    token: string,
-    filters: { status?: TaskStatus | ''; priority?: TaskPriority | '' },
-    onUnauthorized?: () => void
+    auth: AuthRequest,
+    filters: { status?: TaskStatus | ''; priority?: TaskPriority | '' }
   ): Promise<TaskItem[]> {
     const params = new URLSearchParams();
     if (filters.status) params.set('status', filters.status);
     if (filters.priority) params.set('priority', filters.priority);
     const qs = params.toString();
     return requestJson<{ data: TaskItem[] }>(`${API_BASE}/tasks${qs ? `?${qs}` : ''}`, {
-      token,
-      onUnauthorized
+      auth
     }).then((r) => r.data);
   },
 
   createTask(
-    token: string,
-    payload: { title: string; description?: string; priority: TaskPriority },
-    onUnauthorized?: () => void
+    auth: AuthRequest,
+    payload: { title: string; description?: string; priority: TaskPriority }
   ): Promise<TaskItem> {
     return requestJson<{ data: TaskItem }>(`${API_BASE}/tasks`, {
       method: 'POST',
-      token,
-      body: payload,
-      onUnauthorized
+      auth,
+      body: payload
     }).then((r) => r.data);
   },
 
   updateTaskStatus(
-    token: string,
+    auth: AuthRequest,
     taskId: string,
-    status: TaskStatus,
-    onUnauthorized?: () => void
+    status: TaskStatus
   ): Promise<TaskItem> {
     return requestJson<{ data: TaskItem }>(`${API_BASE}/tasks/${taskId}/status`, {
       method: 'PATCH',
-      token,
-      body: { status },
-      onUnauthorized
+      auth,
+      body: { status }
     }).then((r) => r.data);
   },
 
-  deleteTask(token: string, taskId: string, onUnauthorized?: () => void): Promise<void> {
+  deleteTask(auth: AuthRequest, taskId: string): Promise<void> {
     return requestJson<void>(`${API_BASE}/tasks/${taskId}`, {
       method: 'DELETE',
-      token,
-      onUnauthorized
+      auth
     });
   },
 
-  triggerAnalyticsReport(token: string, onUnauthorized?: () => void): Promise<AnalyticsReport> {
+  triggerAnalyticsReport(auth: AuthRequest, archive = false): Promise<AnalyticsReport> {
     return requestJson<AnalyticsReport>(`${ANALYTICS_BASE}/reports?format=json`, {
-      method: 'POST',
-      token,
-      onUnauthorized
+      method: archive ? 'POST' : 'GET',
+      auth
     });
   },
 
   async downloadReportFile(
-    token: string,
-    format: 'csv' | 'json',
-    onUnauthorized?: () => void
+    auth: AuthRequest,
+    format: 'csv' | 'json'
   ): Promise<void> {
     const res = await fetchWithTimeout(`${ANALYTICS_BASE}/reports?format=${format}`, {
       method: 'GET',
+      signal: auth.signal,
       headers: {
-        Authorization: `Bearer ${token}`
+        Authorization: `Bearer ${auth.token}`
       }
     });
 
     if (!res.ok) {
-      if (res.status === 401 && onUnauthorized) {
-        onUnauthorized();
-      }
+      if (res.status === 401) auth.onUnauthorized();
       throw await parseErrorResponse(res);
     }
 
     const blob = await res.blob();
+    auth.signal.throwIfAborted();
     const objectUrl = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = objectUrl;

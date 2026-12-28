@@ -65,6 +65,8 @@ export function TaskBoard({
       setTitle('');
       setDescription('');
       setPriority('medium');
+    } catch {
+      // El padre muestra el error. Conservamos el formulario para reintentar.
     } finally {
       setCreating(false);
     }
@@ -109,7 +111,7 @@ export function TaskBoard({
             <span>Descripcion (opcional)</span>
             <input
               type="text"
-              maxLength={500}
+                maxLength={2000}
               value={description}
               onChange={(e) => setDescription(e.target.value)}
               placeholder="Contexto tecnico o criterios de aceptacion"

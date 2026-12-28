@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
-import { apiClient } from './api/client';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { apiClient, type AuthRequest } from './api/client';
 import { AnalyticsPanel } from './components/AnalyticsPanel';
 import { AuthView } from './components/AuthView';
 import { TaskBoard } from './components/TaskBoard';
@@ -8,22 +8,16 @@ import type {
   AuthResponse,
   TaskItem,
   TaskPriority,
-  TaskStatus,
-  UserProfile
+  TaskStatus
 } from './types';
 
 const STORAGE_KEY = 'taskflow_session';
 
-interface StoredSession {
-  token: string;
-  user: UserProfile;
-}
-
-function readStoredSession(): StoredSession | null {
+function readStoredSession(): AuthResponse | null {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as StoredSession;
+    const parsed = JSON.parse(raw) as AuthResponse;
     if (typeof parsed.token === 'string' && parsed.user?.id) {
       return parsed;
     }
@@ -34,7 +28,36 @@ function readStoredSession(): StoredSession | null {
 }
 
 export function App() {
-  const [session, setSession] = useState<StoredSession | null>(() => readStoredSession());
+  const [session, setSession] = useState(readStoredSession);
+  const handleLogout = useCallback(() => {
+    window.localStorage.removeItem(STORAGE_KEY);
+    setSession(null);
+  }, []);
+
+  if (!session) {
+    return <AuthView onAuthenticated={(auth) => {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(auth));
+      setSession(auth);
+    }} />;
+  }
+  return <Dashboard key={session.user.id} session={session} onLogout={handleLogout} />;
+}
+
+function Dashboard({ session, onLogout }: { session: AuthResponse; onLogout: () => void }) {
+  const refreshTimer = useRef<number | undefined>(undefined);
+  const auth = useMemo(() => {
+    const controller = new AbortController();
+    return {
+      token: session.token,
+      signal: controller.signal,
+      onUnauthorized() {
+        if (controller.signal.aborted) return;
+        controller.abort();
+        window.clearTimeout(refreshTimer.current);
+        onLogout();
+      }
+    } satisfies AuthRequest;
+  }, [session, onLogout]);
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [loadingTasks, setLoadingTasks] = useState(false);
   const [busyTaskId, setBusyTaskId] = useState<string | null>(null);
@@ -48,67 +71,52 @@ export function App() {
   const [downloadingFormat, setDownloadingFormat] = useState<'csv' | 'json' | null>(null);
   const [reportError, setReportError] = useState<string | null>(null);
 
-  const handleLogout = useCallback(() => {
-    window.localStorage.removeItem(STORAGE_KEY);
-    setSession(null);
-    setTasks([]);
-    setReport(null);
-    setTaskError(null);
-    setReportError(null);
-  }, []);
-
-  const handleAuthenticated = (auth: AuthResponse) => {
-    const next: StoredSession = { token: auth.token, user: auth.user };
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-    setSession(next);
-  };
-
+  const tasksRequest = useRef(0);
+  const reportRequest = useRef(0);
   const fetchTasks = useCallback(async () => {
-    if (!session) return;
+    const request = ++tasksRequest.current;
     setLoadingTasks(true);
     setTaskError(null);
     try {
-      const list = await apiClient.listTasks(
-        session.token,
-        { status: statusFilter, priority: priorityFilter },
-        handleLogout
-      );
-      setTasks(list);
+      const list = await apiClient.listTasks(auth, { status: statusFilter, priority: priorityFilter });
+      if (request === tasksRequest.current) setTasks(list);
     } catch (err) {
-      setTaskError(err instanceof Error ? err.message : 'Error al cargar tareas');
+      if (request === tasksRequest.current) setTaskError(err instanceof Error ? err.message : 'Error al cargar tareas');
     } finally {
-      setLoadingTasks(false);
+      if (request === tasksRequest.current) setLoadingTasks(false);
     }
-  }, [session, statusFilter, priorityFilter, handleLogout]);
+  }, [auth, statusFilter, priorityFilter]);
 
-  const fetchReport = useCallback(async () => {
-    if (!session) return;
+  const fetchReport = useCallback(async (archive = false) => {
+    window.clearTimeout(refreshTimer.current);
+    const request = ++reportRequest.current;
     setLoadingReport(true);
     setReportError(null);
     try {
-      const nextReport = await apiClient.triggerAnalyticsReport(session.token, handleLogout);
-      setReport(nextReport);
+      const nextReport = await apiClient.triggerAnalyticsReport(auth, archive);
+      if (request === reportRequest.current) setReport(nextReport);
     } catch (err) {
-      setReportError(err instanceof Error ? err.message : 'Error al consultar Servicio B');
+      if (request === reportRequest.current) setReportError(err instanceof Error ? err.message : 'Error al consultar Servicio B');
     } finally {
-      setLoadingReport(false);
+      if (request === reportRequest.current) setLoadingReport(false);
     }
-  }, [session, handleLogout]);
+  }, [auth]);
 
   useEffect(() => {
-    if (!session) return;
     void fetchTasks();
-  }, [session, fetchTasks]);
+  }, [fetchTasks]);
 
   useEffect(() => {
-    if (!session) return;
     void fetchReport();
-  }, [session, fetchReport]);
+    return () => window.clearTimeout(refreshTimer.current);
+  }, [fetchReport]);
 
   const scheduleAnalyticsRefresh = () => {
-    window.setTimeout(() => {
+    if (auth.signal.aborted) return;
+    window.clearTimeout(refreshTimer.current);
+    refreshTimer.current = window.setTimeout(() => {
       void fetchReport();
-    }, 300);
+    }, 500);
   };
 
   const handleCreateTask = async (payload: {
@@ -116,10 +124,9 @@ export function App() {
     description: string;
     priority: TaskPriority;
   }) => {
-    if (!session) return;
     setTaskError(null);
     try {
-      await apiClient.createTask(session.token, payload, handleLogout);
+      await apiClient.createTask(auth, payload);
       await fetchTasks();
       scheduleAnalyticsRefresh();
     } catch (err) {
@@ -129,11 +136,10 @@ export function App() {
   };
 
   const handleChangeStatus = async (taskId: string, nextStatus: TaskStatus) => {
-    if (!session) return;
     setBusyTaskId(taskId);
     setTaskError(null);
     try {
-      await apiClient.updateTaskStatus(session.token, taskId, nextStatus, handleLogout);
+      await apiClient.updateTaskStatus(auth, taskId, nextStatus);
       await fetchTasks();
       scheduleAnalyticsRefresh();
     } catch (err) {
@@ -144,11 +150,10 @@ export function App() {
   };
 
   const handleDeleteTask = async (taskId: string) => {
-    if (!session) return;
     setBusyTaskId(taskId);
     setTaskError(null);
     try {
-      await apiClient.deleteTask(session.token, taskId, handleLogout);
+      await apiClient.deleteTask(auth, taskId);
       await fetchTasks();
       scheduleAnalyticsRefresh();
     } catch (err) {
@@ -159,21 +164,16 @@ export function App() {
   };
 
   const handleDownloadReport = async (format: 'csv' | 'json') => {
-    if (!session) return;
     setDownloadingFormat(format);
     setReportError(null);
     try {
-      await apiClient.downloadReportFile(session.token, format, handleLogout);
+      await apiClient.downloadReportFile(auth, format);
     } catch (err) {
       setReportError(err instanceof Error ? err.message : 'Error al descargar reporte');
     } finally {
       setDownloadingFormat(null);
     }
   };
-
-  if (!session) {
-    return <AuthView onAuthenticated={handleAuthenticated} />;
-  }
 
   return (
     <div className="app-shell">
@@ -184,7 +184,7 @@ export function App() {
             Sesion activa: {session.user.name} ({session.user.email})
           </span>
         </div>
-        <button type="button" className="btn btn-secondary" onClick={handleLogout}>
+        <button type="button" className="btn btn-secondary" onClick={auth.onUnauthorized}>
           Cerrar sesion
         </button>
       </header>
@@ -220,7 +220,7 @@ export function App() {
           loading={loadingReport}
           downloading={downloadingFormat}
           error={reportError}
-          onTriggerReport={fetchReport}
+          onTriggerReport={() => fetchReport(true)}
           onDownload={handleDownloadReport}
         />
       </main>

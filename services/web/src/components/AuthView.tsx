@@ -14,14 +14,6 @@ export function AuthView({ onAuthenticated }: AuthViewProps) {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const fillDemoCredentials = () => {
-    setMode('register');
-    setName('Evaluador Tecnico');
-    setEmail('evaluador@taskflow.local');
-    setPassword('TaskFlow2026!');
-    setError(null);
-  };
-
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setSubmitting(true);
@@ -130,14 +122,6 @@ export function AuthView({ onAuthenticated }: AuthViewProps) {
                 : mode === 'register'
                   ? 'Registrar e ingresar'
                   : 'Ingresar'}
-            </button>
-            <button
-              type="button"
-              className="btn btn-secondary"
-              onClick={fillDemoCredentials}
-              disabled={submitting}
-            >
-              Autocompletar demo
             </button>
           </div>
         </form>
