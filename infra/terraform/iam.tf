@@ -55,10 +55,19 @@ resource "aws_iam_role" "worker_task" {
 
 data "aws_iam_policy_document" "worker_s3_reports" {
   statement {
-    sid       = "WriteReadReportsPrefixOnly"
+    sid       = "WriteReportsPrefixOnly"
     effect    = "Allow"
-    actions   = ["s3:PutObject", "s3:GetObject"]
+    actions   = ["s3:PutObject"]
     resources = ["${aws_s3_bucket.reports.arn}/reports/*"]
+  }
+  statement {
+    actions   = ["elasticfilesystem:ClientMount", "elasticfilesystem:ClientWrite"]
+    resources = [aws_efs_file_system.analytics.arn]
+    condition {
+      test     = "StringEquals"
+      variable = "elasticfilesystem:AccessPointArn"
+      values   = [aws_efs_access_point.analytics.arn]
+    }
   }
 }
 

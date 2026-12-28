@@ -28,28 +28,29 @@ resource "aws_db_subnet_group" "postgres" {
 }
 
 resource "aws_db_instance" "postgres" {
-  identifier              = "${local.name_prefix}-postgres"
-  engine                  = "postgres"
-  engine_version          = "16.4"
-  instance_class          = var.db_instance_class
-  allocated_storage       = 20
-  max_allocated_storage   = 100
-  storage_encrypted       = true
-  db_name                 = "taskflow"
-  username                = "taskflow_app"
-  password                = random_password.db_master.result
-  db_subnet_group_name    = aws_db_subnet_group.postgres.name
-  vpc_security_group_ids  = [aws_security_group.rds.id]
-  multi_az                = var.environment == "prod"
-  publicly_accessible     = false
-  backup_retention_period = 7
-  deletion_protection     = var.environment == "prod"
-  skip_final_snapshot     = var.environment != "prod"
+  identifier                = "${local.name_prefix}-postgres"
+  engine                    = "postgres"
+  engine_version            = "16"
+  instance_class            = var.db_instance_class
+  allocated_storage         = 20
+  max_allocated_storage     = 100
+  storage_encrypted         = true
+  db_name                   = "taskflow"
+  username                  = "taskflow_app"
+  password                  = random_password.db_master.result
+  db_subnet_group_name      = aws_db_subnet_group.postgres.name
+  vpc_security_group_ids    = [aws_security_group.rds.id]
+  multi_az                  = var.environment == "prod"
+  publicly_accessible       = false
+  backup_retention_period   = 7
+  deletion_protection       = var.environment == "prod"
+  skip_final_snapshot       = var.environment != "prod"
+  final_snapshot_identifier = "${local.name_prefix}-postgres-final"
 }
 
 resource "aws_secretsmanager_secret_version" "database_url" {
   secret_id     = aws_secretsmanager_secret.database_url.id
-  secret_string = "postgresql://${aws_db_instance.postgres.username}:${random_password.db_master.result}@${aws_db_instance.postgres.endpoint}/${aws_db_instance.postgres.db_name}"
+  secret_string = "postgresql://${aws_db_instance.postgres.username}:${random_password.db_master.result}@${aws_db_instance.postgres.endpoint}/${aws_db_instance.postgres.db_name}?sslmode=verify-full&sslrootcert=/app/rds-ca.pem"
 }
 
 resource "aws_elasticache_subnet_group" "redis" {
@@ -68,8 +69,45 @@ resource "aws_elasticache_replication_group" "redis" {
   subnet_group_name          = aws_elasticache_subnet_group.redis.name
   security_group_ids         = [aws_security_group.redis.id]
   at_rest_encryption_enabled = true
-  transit_encryption_enabled = false
+  transit_encryption_enabled = true
+  parameter_group_name       = aws_elasticache_parameter_group.streams.name
   automatic_failover_enabled = var.environment == "prod"
+}
+
+resource "aws_elasticache_parameter_group" "streams" {
+  name   = "${local.name_prefix}-streams"
+  family = "redis7"
+  parameter {
+    name  = "maxmemory-policy"
+    value = "noeviction"
+  }
+}
+
+resource "aws_efs_file_system" "analytics" {
+  encrypted = true
+}
+
+resource "aws_efs_access_point" "analytics" {
+  file_system_id = aws_efs_file_system.analytics.id
+  posix_user {
+    uid = 10001
+    gid = 10001
+  }
+  root_directory {
+    path = "/analytics"
+    creation_info {
+      owner_uid   = 10001
+      owner_gid   = 10001
+      permissions = "750"
+    }
+  }
+}
+
+resource "aws_efs_mount_target" "analytics" {
+  count           = 2
+  file_system_id  = aws_efs_file_system.analytics.id
+  subnet_id       = aws_subnet.private_data[count.index].id
+  security_groups = [aws_security_group.analytics_storage.id]
 }
 
 # Bucket S3 privado para archivado duradero de reportes CSV/JSON

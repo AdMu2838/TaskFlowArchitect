@@ -76,13 +76,30 @@ resource "aws_lb_listener" "http" {
   protocol          = "HTTP"
 
   default_action {
+    type = "redirect"
+    redirect {
+      port        = "443"
+      protocol    = "HTTPS"
+      status_code = "HTTP_301"
+    }
+  }
+}
+
+resource "aws_lb_listener" "https" {
+  load_balancer_arn = aws_lb.main.arn
+  port              = 443
+  protocol          = "HTTPS"
+  certificate_arn   = var.certificate_arn
+  ssl_policy        = "ELBSecurityPolicy-TLS13-1-2-2021-06"
+
+  default_action {
     type             = "forward"
     target_group_arn = aws_lb_target_group.web.arn
   }
 }
 
 resource "aws_lb_listener_rule" "api" {
-  listener_arn = aws_lb_listener.http.arn
+  listener_arn = aws_lb_listener.https.arn
   priority     = 10
 
   action {
@@ -98,7 +115,7 @@ resource "aws_lb_listener_rule" "api" {
 }
 
 resource "aws_lb_listener_rule" "worker" {
-  listener_arn = aws_lb_listener.http.arn
+  listener_arn = aws_lb_listener.https.arn
   priority     = 20
 
   action {
@@ -134,7 +151,7 @@ resource "aws_ecs_task_definition" "api" {
       environment = [
         { name = "NODE_ENV", value = "production" },
         { name = "API_PORT", value = "3000" },
-        { name = "REDIS_URL", value = "redis://${aws_elasticache_replication_group.redis.primary_endpoint_address}:6379" },
+        { name = "REDIS_URL", value = "rediss://${aws_elasticache_replication_group.redis.primary_endpoint_address}:6379" },
         { name = "REDIS_STREAM_KEY", value = "taskflow:events" }
       ]
       secrets = [
@@ -162,17 +179,33 @@ resource "aws_ecs_task_definition" "worker" {
   execution_role_arn       = aws_iam_role.ecs_execution.arn
   task_role_arn            = aws_iam_role.worker_task.arn
 
+  volume {
+    name = "analytics"
+    efs_volume_configuration {
+      file_system_id     = aws_efs_file_system.analytics.id
+      transit_encryption = "ENABLED"
+      authorization_config {
+        access_point_id = aws_efs_access_point.analytics.id
+        iam             = "ENABLED"
+      }
+    }
+  }
+
   container_definitions = jsonencode([
     {
       name      = "analytics-worker"
       image     = var.worker_image
       essential = true
+      mountPoints = [
+        { sourceVolume = "analytics", containerPath = "/data", readOnly = false }
+      ]
       portMappings = [
         { containerPort = 8000, protocol = "tcp" }
       ]
       environment = [
         { name = "ANALYTICS_PORT", value = "8000" },
-        { name = "REDIS_URL", value = "redis://${aws_elasticache_replication_group.redis.primary_endpoint_address}:6379" },
+        { name = "ANALYTICS_DB_PATH", value = "/data/analytics.sqlite3" },
+        { name = "REDIS_URL", value = "rediss://${aws_elasticache_replication_group.redis.primary_endpoint_address}:6379" },
         { name = "REDIS_STREAM_KEY", value = "taskflow:events" },
         { name = "REPORTS_S3_BUCKET", value = aws_s3_bucket.reports.bucket }
       ]
@@ -221,6 +254,9 @@ resource "aws_ecs_task_definition" "web" {
 }
 
 resource "aws_ecs_service" "api" {
+  depends_on = [aws_lb_listener_rule.api, aws_iam_role_policy.ecs_exec_secrets,
+    aws_secretsmanager_secret_version.database_url, aws_secretsmanager_secret_version.jwt,
+  aws_iam_role_policy_attachment.ecs_exec_managed, aws_route_table_association.private_app]
   name            = "${local.name_prefix}-api"
   cluster         = aws_ecs_cluster.main.id
   task_definition = aws_ecs_task_definition.api.arn
@@ -241,11 +277,17 @@ resource "aws_ecs_service" "api" {
 }
 
 resource "aws_ecs_service" "worker" {
-  name            = "${local.name_prefix}-worker"
-  cluster         = aws_ecs_cluster.main.id
-  task_definition = aws_ecs_task_definition.worker.arn
-  desired_count   = 1
-  launch_type     = "FARGATE"
+  depends_on = [aws_lb_listener_rule.worker, aws_efs_mount_target.analytics, aws_iam_role_policy.worker_s3,
+    aws_iam_role_policy.ecs_exec_secrets, aws_secretsmanager_secret_version.jwt,
+  aws_iam_role_policy_attachment.ecs_exec_managed, aws_route_table_association.private_app]
+  # SQLite requiere un único escritor, incluso durante un despliegue.
+  deployment_minimum_healthy_percent = 0
+  deployment_maximum_percent         = 100
+  name                               = "${local.name_prefix}-worker"
+  cluster                            = aws_ecs_cluster.main.id
+  task_definition                    = aws_ecs_task_definition.worker.arn
+  desired_count                      = 1
+  launch_type                        = "FARGATE"
 
   network_configuration {
     subnets          = aws_subnet.private_app[*].id
@@ -261,6 +303,7 @@ resource "aws_ecs_service" "worker" {
 }
 
 resource "aws_ecs_service" "web" {
+  depends_on      = [aws_lb_listener.https, aws_iam_role_policy_attachment.ecs_exec_managed, aws_route_table_association.private_app]
   name            = "${local.name_prefix}-web"
   cluster         = aws_ecs_cluster.main.id
   task_definition = aws_ecs_task_definition.web.arn

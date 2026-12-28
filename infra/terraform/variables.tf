@@ -27,22 +27,24 @@ variable "vpc_cidr" {
   default     = "10.20.0.0/16"
 }
 
+variable "certificate_arn" {
+  description = "ARN del certificado ACM emitido para el dominio del ALB en la misma región"
+  type        = string
+}
+
 variable "api_image" {
   description = "URI de imagen ECR para Servicio A (API Node.js)"
   type        = string
-  default     = "123456789012.dkr.ecr.us-east-1.amazonaws.com/taskflow-api:latest"
 }
 
 variable "worker_image" {
   description = "URI de imagen ECR para Servicio B (Worker Python)"
   type        = string
-  default     = "123456789012.dkr.ecr.us-east-1.amazonaws.com/taskflow-worker:latest"
 }
 
 variable "web_image" {
   description = "URI de imagen ECR para Servicio C (Frontend React)"
   type        = string
-  default     = "123456789012.dkr.ecr.us-east-1.amazonaws.com/taskflow-web:latest"
 }
 
 variable "db_instance_class" {

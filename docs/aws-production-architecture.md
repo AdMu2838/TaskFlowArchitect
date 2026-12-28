@@ -1,82 +1,87 @@
-# Arquitectura de Produccion en AWS — TaskFlow Architect
+# TaskFlow en AWS
 
-Este documento detalla las decisiones de diseno para llevar **TaskFlow Architect** a produccion sobre AWS, respaldadas por las definiciones de Terraform ubicadas en `infra/terraform/`.
-
----
-
-## 1. Diagrama de Topologia en AWS
+Propuesta de producción definida en [Terraform](../infra/terraform/). El entorno local funciona sin AWS. Desplegar esta infraestructura genera costes, incluidos NAT, balanceador, cómputo y almacenamiento.
 
 ```mermaid
 flowchart TB
-    Internet["Clientes HTTPS (Internet)"] --> ALB["Application Load Balancer (Subredes Publicas 2 AZs)"]
-
-    subgraph VPC["VPC 10.20.0.0/16 (Multi-AZ)"]
-        subgraph Public["Subredes Publicas"]
-            ALB
-            NAT["NAT Gateway"]
+    Internet[Cliente HTTPS] --> ALB
+    subgraph VPC["VPC en dos zonas de disponibilidad"]
+        subgraph Public["Subredes públicas"]
+            ALB[ALB con certificado ACM]
+            NAT[NAT Gateway]
         end
-
-        subgraph PrivateApp["Subredes Privadas de Aplicacion (ECS Fargate)"]
-            Web["ECS Service: Web (React + Nginx Unprivileged, x2)"]
-            API["ECS Service: API Principal (Node.js/TS, x2)"]
-            Worker["ECS Service: Analytics Worker (Python/FastAPI, x1)"]
+        subgraph App["Subredes privadas · ECS Fargate"]
+            Web[Web × 2]
+            API[API × 2]
+            Worker[Worker × 1]
         end
-
-        subgraph PrivateData["Subredes Privadas de Datos"]
-            RDS[("Amazon RDS PostgreSQL 16 Multi-AZ")]
-            Redis[("Amazon ElastiCache Redis 7")]
+        subgraph Data["Subredes privadas de datos"]
+            PG[(RDS PostgreSQL 16)]
+            Bus[(ElastiCache Redis 7)]
+            FS[(EFS · SQLite)]
         end
     end
-
-    ALB -->|"/* (default)"| Web
+    ALB -->|"/"| Web
     ALB -->|"/api/*"| API
     ALB -->|"/analytics/*"| Worker
-
-    API -->|"TCP 5432 (SG exclusivo API)"| RDS
-    API -->|"XADD taskflow:events"| Redis
-    Worker -->|"XREADGROUP analytics_workers"| Redis
-
-    Worker -->|"PutObject / GetObject (reports/*)"| S3[("Amazon S3 Bucket Privado (SSE-AES256)")]
-    Secrets["AWS Secrets Manager (DATABASE_URL, JWT_SECRET)"] -.->|"Inyeccion en arranque"| API
-    Secrets -.->|"Inyeccion en arranque"| Worker
-    CW["Amazon CloudWatch (Logs + Container Insights + Alarmas 5xx)"] -.-> PrivateApp
+    API -->|"SQL con TLS · 5432"| PG
+    API -->|"XADD con TLS"| Bus
+    Worker -->|"XREADGROUP y XACK con TLS"| Bus
+    Worker -->|"Punto de acceso · 2049"| FS
+    Worker -->|"PutObject: reports/*"| S3[(S3 privado)]
+    Secrets[Secrets Manager] -.-> API
+    Secrets -.-> Worker
+    App --> NAT
+    App -.-> Logs[CloudWatch]
 ```
 
----
+## Decisiones y límites
 
-## 2. Mapeo del Entorno Local hacia Servicios Administrados AWS
+- **Entrada.** El ALB redirige HTTP a HTTPS y enruta por ruta. Las tareas no tienen IP pública y solo admiten conexiones de entrada desde el grupo de seguridad del ALB. El ALB sustituye al gateway local; para replicar sus límites por IP se necesitaría una regla de AWS WAF.
+- **API.** Dos tareas comparten RDS. Sus publicadores bloquean los lotes de la outbox durante la entrega. Solo el grupo de la API llega al puerto 5432. La imagen `aws` contiene las autoridades de certificación de RDS para verificar el servidor. Hay cifrado en reposo, siete días de copias de seguridad y Multi-AZ en `prod`.
+- **Redis.** La API y el worker acceden por TLS a ElastiCache. `noeviction` evita descartar mensajes por presión de memoria. Producción tiene dos nodos con failover; staging tiene uno. La replicación no sustituye una estrategia de reconstrucción ante pérdidas.
+- **Persistencia analítica.** EFS cifrado conserva `/data/analytics.sqlite3` cuando se reemplaza la tarea. El punto de acceso usa UID/GID `10001`. ECS detiene la versión anterior antes de arrancar la nueva: habrá una pausa en los reportes. SQLite sobre un sistema de archivos de red exige comprobar el bloqueo y la durabilidad bajo fallos. Para alta disponibilidad migraría la vista a una base administrada antes de añadir réplicas.
+- **Archivo.** Con `REPORTS_S3_BUCKET`, `POST /analytics/reports` escribe el JSON o CSV en `reports/<usuario>/<uuid>.<formato>` y responde `503` si falla el archivo. `GET` solo consulta. El bucket privado cifra los objetos y los elimina tras 90 días.
+- **IAM.** El rol de ejecución descarga imágenes, emite logs y lee los dos secretos. ECS entrega `DATABASE_URL` solo a la API y `JWT_SECRET` a la API y al worker. Los roles de aplicación de la web y la API no acceden a otras API de AWS. El worker solo puede montar y escribir en su punto de acceso EFS y ejecutar `s3:PutObject` en `reports/*`. Los secretos generados también aparecen en el estado de Terraform: usá un backend remoto cifrado y de acceso restringido.
+- **Operación.** CloudWatch conserva logs 30 días. Hay Container Insights y una alarma si los destinos del ALB superan diez respuestas 5xx por minuto durante dos minutos. Queda conectar una acción de aviso. Un solo NAT reduce costes y constituye un punto de fallo compartido.
 
-| Componente Local (`docker-compose.yml`) | Equivalente en AWS (`infra/terraform/`) | Justificacion Operativa |
-| :--- | :--- | :--- |
-| `gateway` (Nginx Reverse Proxy) | **Application Load Balancer (ALB)** | Enrutamiento L7 por path (`/api/*`, `/analytics/*`, `/*`), terminacion TLS con ACM y health checks nativos por servicio. |
-| `api`, `analytics-worker`, `web` | **Amazon ECS on AWS Fargate** | Ejecucion serverless de contenedores sin administrar parches del sistema operativo ni instancias EC2 subyacentes. |
-| `postgres:16-alpine` | **Amazon RDS for PostgreSQL 16 (Multi-AZ)** | Failover automatico entre zonas de disponibilidad, backups diarios con retencion de 7 dias y cifrado KMS/AES-256 en reposo. |
-| `redis:7-alpine` | **Amazon ElastiCache for Redis 7** | Baja latencia sub-milisegundo para Redis Streams (`XADD` / `XREADGROUP`) con replicacion primaria-secundaria y failover automatico. |
-| Exportacion local CSV/JSON | **Amazon S3 (Bucket Privado)** | Almacenamiento durable de reportes historicos con bloqueo total de acceso publico, cifrado SSE-S3 y expiracion automatica a 90 dias. |
-| Variables `.env` (`chmod 600`) | **AWS Secrets Manager** | Cero credenciales en texto plano dentro de variables de entorno o repositorios; rotacion centralizada e inyeccion directa al iniciar la tarea ECS. |
-| Logs JSON por `stdout` | **Amazon CloudWatch Logs & Alarms** | Retencion estructurada de 30 dias, metricas con Container Insights y alarma automatica ante picos de respuestas `HTTP 5xx`. |
+## Comprobación local sin desplegar
 
----
+Desde la raíz, con Terraform 1.7 o posterior:
 
-## 3. Seguridad y Principio de Minimo Privilegio (IAM y Red)
+```bash
+terraform -chdir=infra/terraform fmt -check
+terraform -chdir=infra/terraform init -backend=false -input=false
+terraform -chdir=infra/terraform validate
+```
 
-### Aislamiento en Red (Defense in Depth)
-1. **Tres niveles de subredes**: Solo el ALB reside en subredes publicas. Las tareas Fargate corren con `assign_public_ip = false` en subredes privadas de aplicacion, mientras que RDS y ElastiCache viven en subredes privadas de datos sin ruta directa desde Internet.
-2. **Security Groups encadenados por identidad**:
-   - `api_task`, `worker_task` y `web_task` unicamente aceptan paquetes TCP provenientes del Security Group del ALB.
-   - `rds-sg` acepta conexiones en el puerto `5432` **exclusivamente** desde `api-sg`. Ni el frontend ni el worker Python pueden abrir sockets hacia PostgreSQL, reforzando a nivel de red el patron *Database-per-Service*.
-   - `redis-sg` acepta conexiones en `6379` unicamente desde `api-sg` y `worker-sg`.
+Esto valida la configuración y los proveedores. La disponibilidad regional de recursos, los permisos y la conectividad se comprueban en una cuenta de staging.
 
-### Separacion Estricta de Roles IAM (`infra/terraform/iam.tf`)
-Se evita el antipatron de compartir un rol comodin entre todos los microservicios:
-- **`ecs_execution_role`**: Usado solo por el agente de Fargate al iniciar el contenedor. Tiene permiso `secretsmanager:GetSecretValue` restringido exactamente a los ARNs de `jwt-secret` y `database-url` (nunca `Resource = "*"`).
-- **`api_task_role`**: Sin permisos sobre S3 ni otros recursos de cuenta; su comunicacion ocurre dentro de la VPC hacia RDS y Redis.
-- **`worker_task_role`**: Autorizado unicamente para `s3:PutObject` y `s3:GetObject` bajo el prefijo `${bucket_arn}/reports/*`. No puede listar ni borrar buckets.
-- **`web_task_role`**: Rol vacio sin permisos sobre APIs de AWS, reduciendo la superficie de ataque en la capa de presentacion estatica.
+## Procedimiento de despliegue
 
----
+1. Preparar una cuenta de staging, un backend de estado remoto con bloqueo, tres repositorios ECR y un certificado ACM emitido en la región del balanceador. Los repositorios, el certificado, el backend remoto y el DNS son prerrequisitos externos.
+2. Autenticarse en ECR con un rol temporal. Definir `API_IMAGE`, `WORKER_IMAGE` y `WEB_IMAGE` como URI completas de ECR con una etiqueta inmutable, por ejemplo el SHA del commit, y `CERTIFICATE_ARN` como ARN del certificado.
 
-## 4. Consideraciones de Escalabilidad y Costos
+   ```bash
+   docker build --target aws -t "$API_IMAGE" services/api
+   docker build --target aws -t "$WORKER_IMAGE" services/analytics-worker
+   docker build -t "$WEB_IMAGE" services/web
+   docker push "$API_IMAGE"
+   docker push "$WORKER_IMAGE"
+   docker push "$WEB_IMAGE"
+   ```
 
-- **Escalamiento horizontal diferenciado**: `api` y `web` son completamente *stateless* y corren con `desired_count = 2` repartidos en dos zonas de disponibilidad. `analytics-worker` se configura inicialmente con `desired_count = 1` porque mantiene su proyeccion analitica embebida en SQLite; para escalar el worker a multiples consumidores paralelos bajo el mismo Consumer Group de Redis (`analytics_workers`), la proyeccion local se migraria a **Amazon DynamoDB** (clave de particion `user_id`, clave de orden `task_id`) manteniendo la misma interfaz `AnalyticsStore`.
-- **Optimizacion de costos**: Instancias Graviton ARM64 (`db.t4g.micro`, `cache.t4g.micro`) reducen aproximadamente un 20% la relacion costo/rendimiento frente a x86. En entornos de *staging*, Terraform desactiva automaticamente `multi_az` en RDS y reduce ElastiCache a un nodo.
+3. Configurar el backend antes de generar estado. Con credenciales temporales y la región adecuada, pasar las entradas requeridas y revisar el plan:
+
+   ```bash
+   export TF_VAR_environment=staging
+   export TF_VAR_certificate_arn="$CERTIFICATE_ARN"
+   export TF_VAR_api_image="$API_IMAGE"
+   export TF_VAR_worker_image="$WORKER_IMAGE"
+   export TF_VAR_web_image="$WEB_IMAGE"
+   terraform -chdir=infra/terraform init -reconfigure
+   terraform -chdir=infra/terraform plan
+   ```
+
+4. Tras aprobar los costes y permisos, aplicar con `terraform -chdir=infra/terraform apply`. Crear el alias DNS del dominio del certificado hacia `alb_dns_name`. Verificar el redireccionamiento HTTPS, ambos healthchecks, el flujo de tareas, la persistencia del reporte al reemplazar el worker y la aparición de un objeto en S3 al generar un reporte.
+5. Para producción, usar estado separado, `TF_VAR_environment=prod` y las mismas imágenes verificadas. La protección contra eliminación de RDS y la instantánea final requieren planificación al retirar el entorno.

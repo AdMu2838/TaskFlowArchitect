@@ -196,6 +196,17 @@ resource "aws_security_group" "rds" {
   }
 }
 
+resource "aws_security_group" "analytics_storage" {
+  name   = "${local.name_prefix}-analytics-efs"
+  vpc_id = aws_vpc.main.id
+  ingress {
+    from_port       = 2049
+    to_port         = 2049
+    protocol        = "tcp"
+    security_groups = [aws_security_group.worker_task.id]
+  }
+}
+
 # ElastiCache Redis solo acepta conexiones desde Servicio A y Servicio B
 resource "aws_security_group" "redis" {
   name        = "${local.name_prefix}-redis-sg"
