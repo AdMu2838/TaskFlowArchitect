@@ -8,7 +8,7 @@ import type { TaskItem, TaskPriority, TaskStatus } from '../types';
 import { Menu } from './Menu';
 import { Dialog, TaskDialog } from './TaskDialog';
 import { useTasks } from './useTasks';
-import { dateLabel, priorities, priorityLabels, statusIcons, statusLabels, statuses, transitions } from './taskLabels';
+import { dateLabel, priorities, priorityLabels, statusIcons, statusLabels, statuses, transitions, type TaskDetails } from './taskLabels';
 
 const actions = {
   pending: 'Volver a pendiente', in_progress: 'Iniciar tarea', completed: 'Completar', cancelled: 'Cancelar tarea'
@@ -64,12 +64,12 @@ export function TaskBoard({ auth, active, onChange }: {
   }, [notice]);
   const searchRef = useRef<HTMLInputElement>(null);
   const query = search.trim().toLowerCase();
-  const board = useTasks(auth, priority, active && !!query);
+  const board = useTasks(auth, priority, status, active && !!query);
   const busy = !!moving || board.loading;
   const filtered = !!query || !!priority || !!status;
   const matches = (task: TaskItem) => (!priority || priority === task.priority)
     && (!status || status === task.status)
-    && `${task.title} ${task.description}`.toLowerCase().includes(query);
+    && (!query || task.title.toLowerCase().includes(query) || task.description.toLowerCase().includes(query));
   const visible = board.tasks.map(task => {
     if (moving?.task.id !== task.id || moving.target === 'delete') return task;
     return { ...task, status: moving.target };
@@ -124,6 +124,24 @@ export function TaskBoard({ auth, active, onChange }: {
     } finally {
       setMoving(null);
     }
+  }
+
+  async function save(details: TaskDetails, requestId: string) {
+    let result: TaskItem;
+    try {
+      result = editor ? await apiClient.updateTask(auth, editor, details)
+        : await apiClient.createTask(auth, { ...details, requestId });
+    } catch (err) {
+      if (!editor || !(err instanceof ApiClientError) || err.status !== 409) throw err;
+      const latest = await apiClient.getTask(auth, editor.id);
+      board.replace(latest);
+      setEditor(latest);
+      return { conflict: latest };
+    }
+    board.replace(result);
+    if (!matches(result)) clearFilters();
+    setNotice(editor ? 'Cambios guardados.' : 'Tarea creada.');
+    onChange();
   }
 
   function endDrag() {
@@ -192,7 +210,9 @@ export function TaskBoard({ auth, active, onChange }: {
                 </div>
                 <button className="task-title" onClick={() => setEditor(task)} disabled={busy}>{task.title}</button>
                 {task.description && <p>{task.description}</p>}
-                <DueDate task={task} now={now} />
+                {moving?.task.id === task.id
+                  ? <small role="status">Guardando…</small>
+                  : <DueDate task={task} now={now} />}
               </article>
             ))}
           </div>
@@ -248,23 +268,14 @@ export function TaskBoard({ auth, active, onChange }: {
       {board.error && <div role="alert" className="alert row">{board.error}
         <button className="icon" aria-label="Cerrar aviso" onClick={() => board.setError('')}><X /></button>
       </div>}
-      {query && Object.values(board.cursors).some(Boolean) && !board.error &&
-        <small role="status">Buscando en las páginas restantes…</small>}
+      {board.searching && <small role="status">Buscando en las páginas restantes…</small>}
       <div className={`lanes${status ? ' single' : ''}`}>
         {statuses.filter(value => !status || value === status).map(column)}
       </div>
       {notice && <div className="toast" role="status"><CircleCheck />{notice}
         <button className="icon" aria-label="Cerrar aviso" onClick={() => setNotice('')}><X /></button>
       </div>}
-      {editor !== undefined && <TaskDialog task={editor ?? undefined} close={() => setEditor(undefined)}
-        onSave={async (details, requestId) => {
-          const result = editor ? await apiClient.updateTask(auth, editor, details)
-            : await apiClient.createTask(auth, { ...details, requestId });
-          board.replace(result);
-          if (!matches(result)) clearFilters();
-          setNotice(editor ? 'Cambios guardados.' : 'Tarea creada.');
-          onChange();
-        }} />}
+      {editor !== undefined && <TaskDialog task={editor ?? undefined} close={() => setEditor(undefined)} onSave={save} />}
       {confirm && <Dialog title={confirm.target === 'delete' ? '¿Eliminar tarea?' : '¿Cancelar tarea?'}
         close={() => setConfirm(null)} busy={busy}>
         <p className="confirm-copy">«{confirm.task.title}». {confirm.target === 'delete'

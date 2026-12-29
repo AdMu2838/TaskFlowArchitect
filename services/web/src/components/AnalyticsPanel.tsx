@@ -17,10 +17,13 @@ interface AnalyticsPanelProps {
 
 function duration(seconds: number | null) {
   if (seconds === null) return 'Sin datos';
-  if (seconds < 60) return `${Math.floor(seconds)} s`;
   const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return `${minutes} min`;
-  return `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
+  const remainder = seconds % 60;
+  const parts = [];
+  if (minutes >= 60) parts.push(`${Math.floor(minutes / 60)} h`);
+  if (minutes) parts.push(`${minutes % 60} min`);
+  if (remainder || !minutes) parts.push(`${remainder.toLocaleString('es-AR', { maximumFractionDigits: 2 })} s`);
+  return parts.join(' ');
 }
 
 function Charts({ report }: { report: AnalyticsReport }) {

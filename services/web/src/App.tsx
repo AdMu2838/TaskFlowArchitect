@@ -15,7 +15,10 @@ function readStoredSession(): AuthResponse | null {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as AuthResponse;
-    if (typeof parsed.token === 'string' && parsed.user?.id) {
+    if (typeof parsed.token === 'string' && parsed.token &&
+        typeof parsed.user?.id === 'string' && parsed.user.id &&
+        typeof parsed.user.name === 'string' && parsed.user.name.trim() &&
+        typeof parsed.user.email === 'string' && parsed.user.email) {
       return parsed;
     }
   } catch {
@@ -41,7 +44,6 @@ export function App() {
 }
 
 function Dashboard({ session, onLogout }: { session: AuthResponse; onLogout: () => void }) {
-  const refreshTimer = useRef<number | undefined>(undefined);
   const auth = useMemo(() => {
     const controller = new AbortController();
     return {
@@ -50,7 +52,6 @@ function Dashboard({ session, onLogout }: { session: AuthResponse; onLogout: () 
       onUnauthorized() {
         if (controller.signal.aborted) return;
         controller.abort();
-        window.clearTimeout(refreshTimer.current);
         onLogout();
       }
     } satisfies AuthRequest;
@@ -68,6 +69,7 @@ function Dashboard({ session, onLogout }: { session: AuthResponse; onLogout: () 
     };
   }, [auth]);
   const [analytics, setAnalytics] = useState(false);
+  const [refreshAt, setRefreshAt] = useState(0);
   const [report, setReport] = useState<AnalyticsReport | null>(null);
   const [loadingReport, setLoadingReport] = useState(false);
   const [downloadingFormat, setDownloadingFormat] = useState<'csv' | 'json' | null>(null);
@@ -99,17 +101,17 @@ function Dashboard({ session, onLogout }: { session: AuthResponse; onLogout: () 
   }, [auth]);
 
   useEffect(() => {
-    void fetchReport();
-    return () => window.clearTimeout(refreshTimer.current);
-  }, [fetchReport]);
-
-  const refreshAfterChange = () => {
-    if (auth.signal.aborted) return;
-    window.clearTimeout(refreshTimer.current);
-    refreshTimer.current = window.setTimeout(() => {
+    if (!analytics) return;
+    // Si se acaba de guardar una tarea, damos tiempo al worker para procesarla.
+    const delay = refreshAt - Date.now();
+    if (delay <= 0) {
       void fetchReport();
-    }, 500);
-  };
+      return;
+    }
+    setLoadingReport(true);
+    const timer = window.setTimeout(() => void fetchReport(), delay);
+    return () => window.clearTimeout(timer);
+  }, [analytics, refreshAt, fetchReport]);
 
   const handleDownloadReport = async (format: 'csv' | 'json') => {
     setDownloadingFormat(format);
@@ -132,10 +134,7 @@ function Dashboard({ session, onLogout }: { session: AuthResponse; onLogout: () 
             <button aria-current={!analytics ? 'page' : undefined} onClick={() => setAnalytics(false)}>
               <Columns3 /> Tablero
             </button>
-            <button aria-current={analytics ? 'page' : undefined} onClick={() => {
-              setAnalytics(true);
-              if (!analytics && !loadingReport) void fetchReport();
-            }}>
+            <button aria-current={analytics ? 'page' : undefined} onClick={() => setAnalytics(true)}>
               <ChartNoAxesColumn /> Analítica
             </button>
           </nav>
@@ -150,7 +149,7 @@ function Dashboard({ session, onLogout }: { session: AuthResponse; onLogout: () 
       </header>
       <main className="container content">
         <div hidden={analytics}>
-          <TaskBoard auth={auth} active={!analytics} onChange={refreshAfterChange} />
+          <TaskBoard auth={auth} active={!analytics} onChange={() => setRefreshAt(Date.now() + 500)} />
         </div>
         {analytics && <AnalyticsPanel
           report={report}

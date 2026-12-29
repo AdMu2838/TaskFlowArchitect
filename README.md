@@ -108,7 +108,7 @@ sequenceDiagram
 
 ### Consistencia y recuperación
 
-- **Contrato v2.** `GET /api/tasks` trae hasta 50 tareas ordenadas por fecha e ID descendentes. Para continuar, pasá `nextCursor` como parámetro `cursor` con los mismos filtros hasta recibir `null`. Cada columna tiene su propio **Cargar más** y muestra `+` junto al recuento si quedan páginas. La búsqueda (`/`) consulta las páginas restantes y filtra por título o descripción en el navegador. Para editar, cambiar el estado o eliminar, enviá `X-Task-Version` con el número `version` de la tarea leída. Si falta, recibís `400`; ante un `409`, refrescá la tarea y revisá los cambios antes de reintentar.
+- **Contrato v2.** `GET /api/tasks` trae hasta 50 tareas ordenadas por fecha e ID descendentes. Para continuar, pasá `nextCursor` como parámetro `cursor` con los mismos filtros hasta recibir `null`. Cada columna tiene su propio **Cargar más** y muestra `+` junto al recuento si quedan páginas. La búsqueda (`/`) consulta las páginas restantes de los estados seleccionados y busca el texto en el título o en la descripción. Para editar, cambiar el estado o eliminar, enviá `X-Task-Version` con el número `version` de la tarea leída. Si falta, recibís `400`; ante un `409`, refrescá la tarea y revisá los cambios antes de reintentar. El editor muestra la última versión y conserva los campos que modificaste para que puedas revisarlos antes de guardar.
 - **Creación.** En `POST /api/tasks`, enviá un `requestId` UUID por acción. La web lo reutiliza al reenviar el mismo formulario tras un error. Sin ese campo opcional cada envío crea una tarea. PostgreSQL conserva la clave por usuario incluso después del borrado. Si la tarea ya no existe o su contenido cambió, el reintento devuelve `409`.
 - **Reportes.** El panel usa `GET /analytics/summary`, que agrega las métricas en SQLite y trae las últimas 15 notificaciones. `GET /analytics/reports` descarga el detalle. El botón manual usa `POST /analytics/reports?summary_only=true`: si hay un bucket configurado, guarda el informe completo y devuelve solo el resumen.
 - **Transactional Outbox.** [PostgresTaskRepository](services/api/src/infrastructure/database/PostgresTaskRepository.ts) guarda la mutación y el evento en una sentencia SQL. Una versión obsoleta produce `409` y no genera otro evento. El [publicador](services/api/src/infrastructure/messaging/OutboxRelay.ts) procesa lotes de hasta 25 eventos. Si Redis falla, el lote queda pendiente en PostgreSQL. La API puede seguir aceptando cambios y su estado indica `degraded`.
@@ -201,11 +201,11 @@ Si ya tenés Chromium y las dependencias de `services/web` instaladas, podés ej
 **Qué ocurre durante la ejecución:**
 
 1. Crea un proyecto Compose con nombre único `taskflow-test-…`, dos réplicas de la API, puertos dinámicos y volúmenes propios. Ignora el `.env` local y reduce a un segundo el tiempo de espera para recuperar mensajes pendientes.
-2. Construye las imágenes, arranca los contenedores y espera hasta 180 segundos a que los servicios estén listos. Después detecta el puerto del gateway y ejecuta [cinco pruebas de Playwright](services/web/tests/stack.spec.ts).
+2. Construye las imágenes, arranca los contenedores y espera hasta 180 segundos a que los servicios estén listos. Después detecta el puerto del gateway y ejecuta [las pruebas de Playwright](services/web/tests/stack.spec.ts).
 3. Comprueba el registro, reintentos tras perder una respuesta, filtros, archivos, descargas, cierre entre pestañas y escrituras concurrentes sobre PostgreSQL. **Detiene Redis y el worker del entorno de prueba** para verificar que se recuperan los eventos pendientes. También comprueba la cola de mensajes inválidos y la persistencia al recrear contenedores.
 4. Al salir, incluso si falla una prueba, elimina los contenedores, las redes y los volúmenes del proyecto temporal. Los datos del entorno de desarrollo se conservan.
 
-**Resultado esperado:** Playwright muestra `5 passed`. Si falla, el script devuelve un código distinto de cero y muestra las últimas 25 líneas de logs de la API, el worker y el gateway antes de limpiar el entorno.
+**Resultado esperado:** todas las pruebas pasan y el script termina con código `0`. Si falla, el script devuelve un código distinto de cero y muestra las últimas 25 líneas de logs de la API, el worker y el gateway antes de limpiar el entorno.
 
 ## Producción en AWS
 

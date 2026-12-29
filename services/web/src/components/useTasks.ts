@@ -5,27 +5,38 @@ import { statuses } from './taskLabels';
 
 type Cursors = Partial<Record<TaskStatus, string | null>>;
 
-export function useTasks(auth: AuthRequest, priority: TaskPriority | '', searching: boolean) {
+function mergeTasks(tasks: TaskItem[]) {
+  const unique = new Map<string, TaskItem>();
+  for (const task of tasks) {
+    const previous = unique.get(task.id);
+    if (!previous || task.version >= previous.version) unique.set(task.id, task);
+  }
+  return [...unique.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
+}
+
+export function useTasks(auth: AuthRequest, priority: TaskPriority | '', statusFilter: TaskStatus | '', searching: boolean) {
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [cursors, setCursors] = useState<Cursors>({});
   const [loading, setLoading] = useState(true);
-  const [loadingMore, setLoadingMore] = useState<TaskStatus | null>(null);
-  const [error, setError] = useState('');
+  const [loadingPage, setLoadingPage] = useState<TaskStatus | null>(null);
+  const [failure, setFailure] = useState<{ message: string; status?: TaskStatus }>();
   const request = useRef(0);
+  const visible = (status?: TaskStatus | null) => !statusFilter || !status || status === statusFilter;
+  const loadingMore = visible(loadingPage) ? loadingPage : null;
+  const error = visible(failure?.status) ? failure?.message : undefined;
 
   const refresh = useCallback(async () => {
     const id = ++request.current;
     setLoading(true);
-    setLoadingMore(null);
-    setError('');
+    setLoadingPage(null);
+    setFailure(undefined);
     try {
       const pages = await Promise.all(statuses.map(status => apiClient.listTasks(auth, { status, priority })));
       if (id !== request.current) return;
-      const unique = new Map(pages.flatMap(page => page.data).map(task => [task.id, task]));
-      setTasks([...unique.values()]);
+      setTasks(mergeTasks(pages.flatMap(page => page.data)));
       setCursors(Object.fromEntries(pages.map((page, i) => [statuses[i], page.nextCursor])));
     } catch (err) {
-      if (id === request.current) setError(err instanceof Error ? err.message : 'No se pudo cargar el tablero.');
+      if (id === request.current) setFailure({ message: err instanceof Error ? err.message : 'No se pudo cargar el tablero.' });
     } finally {
       if (id === request.current) setLoading(false);
     }
@@ -40,39 +51,42 @@ export function useTasks(auth: AuthRequest, priority: TaskPriority | '', searchi
   const loadMore = useCallback(async (status: TaskStatus) => {
     const cursor = cursors[status];
     if (!cursor) return;
-    const id = request.current;
-    setLoadingMore(status);
-    setError('');
+    const id = ++request.current;
+    setLoadingPage(status);
+    setFailure(undefined);
     try {
       const page = await apiClient.listTasks(auth, { status, priority, cursor });
       if (id !== request.current) return;
-      setTasks(current => {
-        const ids = new Set(current.map(task => task.id));
-        return [...current, ...page.data.filter(task => !ids.has(task.id))];
-      });
+      setTasks(current => mergeTasks(current.concat(page.data)));
       setCursors(current => ({ ...current, [status]: page.nextCursor }));
     } catch (err) {
-      if (id === request.current) setError(err instanceof Error ? err.message : 'No se pudieron cargar más tareas.');
+      if (id === request.current) {
+        setFailure({ status, message: err instanceof Error ? err.message : 'No se pudieron cargar más tareas.' });
+      }
     } finally {
-      if (id === request.current) setLoadingMore(null);
+      if (id === request.current) setLoadingPage(null);
     }
   }, [auth, priority, cursors]);
 
-  // La API solo filtra por estado y prioridad. Continuamos la búsqueda en las páginas restantes.
+  const next = searching && statuses.find(status => visible(status) && cursors[status]);
   useEffect(() => {
-    const next = statuses.find(status => cursors[status]);
-    if (!searching || !next || loading || loadingMore || error) return;
+    if (!next || loading || loadingMore || error) return;
     const timer = window.setTimeout(() => void loadMore(next), 300);
     return () => window.clearTimeout(timer);
-  }, [searching, cursors, loading, loadingMore, error, loadMore]);
+  }, [next, loading, loadingMore, error, loadMore]);
 
   const replace = (task: TaskItem, deleted = false) => {
-    setTasks(current => {
-      const rest = current.filter(item => item.id !== task.id);
-      if (deleted || (priority && priority !== task.priority)) return rest;
-      return [task, ...rest].sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
-    });
+    // Una página anterior al cambio puede incluir una tarea que ya se eliminó.
+    ++request.current;
+    setLoadingPage(null);
+    setTasks(current => deleted || (priority && priority !== task.priority)
+      ? current.filter(item => item.id !== task.id)
+      : mergeTasks(current.concat(task)));
   };
 
-  return { tasks, cursors, loading, loadingMore, error, setError, refresh, loadMore, replace };
+  return {
+    tasks, cursors, loading, loadingMore, searching: !!next && !error, error,
+    setError: (message: string) => setFailure(message ? { message } : undefined),
+    refresh, loadMore, replace
+  };
 }

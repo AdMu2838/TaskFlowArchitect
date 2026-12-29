@@ -135,6 +135,10 @@ export const apiClient = {
       `${API_BASE}/tasks${qs ? `?${qs}` : ''}`, { auth });
   },
 
+  getTask(auth: AuthRequest, id: string) {
+    return requestJson<{ data: TaskItem }>(`${API_BASE}/tasks/${id}`, { auth }).then(r => r.data);
+  },
+
   createTask(
     auth: AuthRequest,
     payload: { title: string; description?: string; priority: TaskPriority; requestId: string }
