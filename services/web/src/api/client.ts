@@ -44,7 +44,7 @@ async function fetchWithTimeout(url: string, init: RequestInit): Promise<Respons
   } catch {
     init.signal?.throwIfAborted();
     if (timeout.aborted) {
-      throw new ApiClientError(408, 'REQUEST_TIMEOUT', 'La solicitud excedio el tiempo limite');
+      throw new ApiClientError(408, 'REQUEST_TIMEOUT', 'La solicitud excedió el tiempo límite');
     }
     throw new ApiClientError(0, 'NETWORK_ERROR', 'No se pudo conectar con el servidor');
   }
@@ -144,6 +144,12 @@ export const apiClient = {
       auth,
       body: payload
     }).then((r) => r.data);
+  },
+
+  updateTask(auth: AuthRequest, task: TaskItem, details: Pick<TaskItem, 'title' | 'description' | 'priority'>) {
+    return requestJson<{ data: TaskItem }>(`${API_BASE}/tasks/${task.id}`, {
+      method: 'PATCH', version: task.version, auth, body: details
+    }).then(r => r.data);
   },
 
   updateTaskStatus(

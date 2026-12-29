@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 
 const project = process.env.COMPOSE_PROJECT_NAME;
 if (!project?.startsWith('taskflow-test-') || !process.env.TASKFLOW_URL) {
@@ -21,15 +21,26 @@ const redis = (...args: string[]) => compose('exec', '-T', 'redis', 'redis-cli',
 const sql = (statement: string) => compose('exec', '-T', 'postgres', 'psql', '-U', 'taskflow',
   '-Atc', statement);
 
-test('navegador: registro, error recuperable, tareas, reporte, descarga y cierre', async ({ page }) => {
+async function registerUser(page: Page, email = `${randomUUID()}@example.org`) {
   await page.goto('/');
+  await page.getByLabel('Nombre').fill('Evaluación');
+  await page.getByLabel('Correo electrónico').fill(email);
+  await page.getByLabel('Contraseña', { exact: true }).fill(randomUUID());
+  await page.getByText('Crear cuenta', { exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Nueva tarea' })).toBeEnabled();
+}
+
+async function logout(page: Page) {
+  await page.getByLabel('Mi cuenta').click();
+  await page.getByText('Cerrar sesión').click();
+}
+
+test('navegador: registro, error recuperable, tareas, reporte, descarga y cierre', async ({ page }) => {
+  await registerUser(page);
   expect(await page.locator('script[src^="/assets/"],link[href^="/assets/"]').count()).toBe(0);
   expect((await page.request.get('/assets/missing.js')).status()).toBe(404);
-  await page.getByLabel('Nombre').fill('Evaluación');
-  await page.getByLabel('Correo electronico').fill(`${randomUUID()}@example.org`);
-  await page.getByLabel('Contrasena').fill(randomUUID());
-  await page.getByText('Registrar e ingresar').click();
-  const title = page.getByLabel('Titulo');
+  await page.keyboard.press('n');
+  const title = page.getByLabel('Título');
   await title.fill('Entrega técnica');
   await page.route('**/api/tasks', async route => {
     if (route.request().method() !== 'POST') return route.continue();
@@ -41,34 +52,43 @@ test('navegador: registro, error recuperable, tareas, reporte, descarga y cierre
   await expect(title).toHaveValue('Entrega técnica');
   await page.unroute('**/api/tasks');
   await page.getByText('Crear tarea', { exact: true }).click();
-  await expect(page.getByText('Tareas (1)')).toBeVisible();
+  await expect(page.getByRole('article')).toHaveCount(1);
   const second = await page.context().newPage();
   await second.goto('/');
   await expect(second.getByText('Entrega técnica', { exact: true })).toBeVisible();
-  await page.getByText('Pasar a Completada').click();
-  await expect(page.getByText('Completada', { exact: true })).toBeVisible();
+  const completed = page.getByRole('region', { name: 'Completadas' });
+  await page.getByRole('article').dragTo(completed);
+  await expect(completed.getByText('Entrega técnica')).toBeEnabled();
+  await page.getByText('Analítica', { exact: true }).click();
   await expect.poll(async () => {
-    await page.getByText('Disparar / Actualizar Reporte').click();
+    await page.getByText('Actualizar', { exact: true }).click();
     return page.getByText(/Tarea completada:/).isVisible();
-  }).toBe(true);
-  const download = page.waitForEvent('download');
-  await page.getByText('Exportar CSV').click();
-  expect((await download).suggestedFilename()).toMatch(/\.csv$/);
+  }, { timeout: 15000 }).toBe(true);
+  await expect(page.locator('.metric').filter({ hasText: 'Progreso' })).toContainText('100 %');
+  for (const format of ['CSV', 'JSON']) {
+    const download = page.waitForEvent('download');
+    await page.getByLabel('Exportar').click();
+    await page.getByText(`Exportar ${format}`).click();
+    expect((await download).suggestedFilename()).toMatch(new RegExp(`\\.${format.toLowerCase()}$`));
+  }
+  await page.getByText('Tablero', { exact: true }).click();
+  await page.getByLabel('Acciones de Entrega técnica').click();
+  await page.getByText('Reabrir').click();
+  const inProgress = page.getByRole('region', { name: 'En progreso' });
+  await expect(inProgress.getByText('Entrega técnica')).toBeEnabled();
+  await page.getByRole('article').dragTo(page.getByRole('region', { name: 'Canceladas' }));
+  await page.getByRole('dialog').getByText('Volver').click();
+  await expect(inProgress.getByText('Entrega técnica')).toBeEnabled();
+  await page.getByLabel('Acciones de Entrega técnica').click();
   await page.getByText('Eliminar', { exact: true }).click();
-  await expect(page.getByText('Tareas (0)')).toBeVisible();
-  await page.getByText('Cerrar sesion').click();
-  await expect(page.getByText('Registrar e ingresar')).toBeVisible();
-  await expect(second.getByText('Registrar e ingresar')).toBeVisible();
+  await page.getByRole('dialog').getByText('Eliminar tarea', { exact: true }).click();
+  await expect(page.getByRole('article')).toHaveCount(0);
+  await logout(page);
+  await expect(page.getByText('Crear cuenta', { exact: true })).toBeVisible();
+  await expect(second.getByText('Crear cuenta', { exact: true })).toBeVisible();
 });
 
 test('la respuesta pendiente de una cuenta no llega a la siguiente', async ({ page }) => {
-  await page.goto('/');
-  const register = async () => {
-    await page.getByLabel('Nombre').fill('Prueba');
-    await page.getByLabel('Correo electronico').fill(`${randomUUID()}@example.org`);
-    await page.getByLabel('Contrasena').fill(randomUUID());
-    await page.getByText('Registrar e ingresar').click();
-  };
   let release!: () => void;
   const held = new Promise<void>(resolve => { release = resolve; });
   await page.route('**/analytics/summary', async route => {
@@ -76,26 +96,24 @@ test('la respuesta pendiente de una cuenta no llega a la siguiente', async ({ pa
     await route.fulfill({ status: 401 });
   }, { times: 1 });
   const pending = page.waitForRequest(/analytics\/summary/);
-  await register();
+  await registerUser(page);
   await pending;
   const aborted = page.waitForEvent('requestfailed', req => req.url().includes('/analytics/summary'));
-  await page.getByText('Cerrar sesion').click();
+  await logout(page);
   await aborted;
-  await register();
-  await expect(page.getByText('Tareas (0)')).toBeVisible();
+  await registerUser(page);
+  await expect(page.getByRole('article')).toHaveCount(0);
   release();
-  await expect(page.getByText('Cerrar sesion')).toBeVisible();
+  await expect(page.getByLabel('Mi cuenta')).toBeVisible();
 });
 
 test('respeta el filtro actual y conserva errores de archivo durante un refresco', async ({ page }) => {
-  await page.goto('/');
-  await page.getByLabel('Nombre').fill('Prueba');
-  await page.getByLabel('Correo electronico').fill(`${randomUUID()}@example.org`);
-  await page.getByLabel('Contrasena').fill(randomUUID());
-  await page.getByText('Registrar e ingresar').click();
-  await page.getByLabel('Titulo').fill('Prueba de filtros');
+  await registerUser(page);
+  await page.getByRole('button', { name: 'Nueva tarea' }).click();
+  await page.getByLabel('Título').fill('Prueba de filtros');
   await page.getByText('Crear tarea', { exact: true }).click();
-  await expect(page.getByText('Tareas (1)')).toBeVisible();
+  await expect(page.getByRole('article')).toHaveCount(1);
+  await page.getByText('Analítica', { exact: true }).click();
 
   let releaseArchive!: () => void;
   const archive = new Promise<void>(resolve => { releaseArchive = resolve; });
@@ -104,8 +122,9 @@ test('respeta el filtro actual y conserva errores de archivo durante un refresco
     await route.fulfill({ status: 503, json: { detail: 'Falló el archivo' } });
   });
   const sending = page.waitForRequest(/analytics\/reports/);
-  await page.getByText('Disparar / Actualizar Reporte').click();
+  await page.getByText('Actualizar', { exact: true }).click();
   await sending;
+  await page.getByText('Tablero', { exact: true }).click();
   let releaseStatus!: () => void;
   const status = new Promise<void>(resolve => { releaseStatus = resolve; });
   await page.route('**/api/tasks/*/status', async route => {
@@ -113,39 +132,74 @@ test('respeta el filtro actual y conserva errores de archivo durante un refresco
     await route.continue();
   });
   const patch = page.waitForRequest('**/api/tasks/*/status');
-  await page.getByText('Pasar a Completada').click();
+  await page.getByLabel('Acciones de Prueba de filtros').click();
+  await page.getByText('Completar', { exact: true }).click();
   await patch;
   await page.getByLabel('Filtrar por estado').selectOption('pending');
-  await expect(page.getByText('Tareas (1)')).toBeVisible();
+  await expect(page.getByRole('article')).toHaveCount(0);
   const updated = page.waitForResponse('**/analytics/summary');
   releaseStatus();
   await updated;
-  await expect(page.getByText('Tareas (0)')).toBeVisible();
+  await expect(page.getByRole('article')).toHaveCount(0);
   await expect(page.getByLabel('Filtrar por estado')).toHaveValue('pending');
   releaseArchive();
+  await page.getByText('Analítica', { exact: true }).click();
   await expect(page.getByRole('alert')).toContainText('Falló el archivo');
 });
 
 test('pagina tareas con la misma fecha sin duplicados y mantiene los filtros', async ({ page }) => {
   const email = `${randomUUID()}@example.org`;
-  await page.goto('/');
-  await page.getByLabel('Nombre').fill('Paginación');
-  await page.getByLabel('Correo electronico').fill(email);
-  await page.getByLabel('Contrasena').fill(randomUUID());
-  await page.getByText('Registrar e ingresar').click();
-  await expect(page.getByText('Tareas (0)')).toBeVisible();
+  await registerUser(page, email);
   sql(`INSERT INTO tasks (id, user_id, title, status, priority, sla_deadline, created_at)
        SELECT gen_random_uuid(), users.id, 'Paginada ' || n, 'pending',
               CASE WHEN n = 52 THEN 'low' ELSE 'high' END, now(), date_trunc('second', now())
        FROM users CROSS JOIN generate_series(1, 52) n WHERE email = '${email}'`);
   await page.getByLabel('Filtrar por prioridad').selectOption('high');
-  await expect(page.getByText('Tareas (50)')).toBeVisible();
+  await expect(page.getByRole('article')).toHaveCount(50);
   await page.getByText('Cargar más').click();
-  await expect(page.getByText('Tareas (51)')).toBeVisible();
+  await expect(page.getByRole('article')).toHaveCount(51);
   expect(new Set(await page.locator('.task-title').allTextContents()).size).toBe(51);
   await expect(page.getByText('Cargar más')).toHaveCount(0);
   await page.getByLabel('Filtrar por prioridad').selectOption('low');
-  await expect(page.getByText('Tareas (1)')).toBeVisible();
+  await expect(page.getByRole('article')).toHaveCount(1);
+  await page.getByLabel('Filtrar por prioridad').selectOption('high');
+  await expect(page.getByRole('article')).toHaveCount(50);
+  await page.getByLabel('Buscar tareas').fill('paginada');
+  await expect(page.getByRole('article')).toHaveCount(51);
+});
+
+test('móvil: edición, búsqueda, recuperación de un fallo y cancelación definitiva', async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 812 });
+  await registerUser(page);
+  await page.getByRole('button', { name: 'Nueva tarea' }).click();
+  await page.getByLabel('Título').fill('Borrador');
+  await page.getByRole('dialog').getByText('Crítica', { exact: true }).click();
+  await expect(page.getByText(/Plazo de 4 h/)).toBeVisible();
+  await page.keyboard.press('Control+Enter');
+  await page.getByText('Borrador', { exact: true }).click();
+  await page.getByLabel('Título').fill('Proyecto móvil');
+  await page.getByLabel('Descripción').fill('Revisar requisitos');
+  await page.getByText('Guardar cambios').click();
+  await expect(page.getByText('Proyecto móvil')).toBeVisible();
+  await page.reload();
+  await page.getByLabel('Buscar tareas').fill('Borrador');
+  await expect(page.getByRole('article')).toHaveCount(0);
+  await page.getByLabel('Buscar tareas').fill('requisitos');
+  await expect(page.getByRole('article')).toHaveCount(1);
+  const menu = page.getByLabel('Acciones de Proyecto móvil');
+  await page.route('**/api/tasks/*/status', route => route.fulfill({ status: 503 }), { times: 1 });
+  await menu.click();
+  await page.getByText('Iniciar tarea').click();
+  await expect(page.getByRole('alert')).toBeVisible();
+  await expect(page.getByRole('region', { name: 'Pendientes' }).getByRole('article')).toHaveCount(1);
+  await menu.click();
+  await page.getByText('Cancelar tarea', { exact: true }).click();
+  await page.getByRole('dialog').getByText('Cancelar tarea', { exact: true }).click();
+  await expect(page.getByRole('region', { name: 'Canceladas' }).getByRole('article')).toHaveCount(1);
+  await menu.click();
+  await expect(page.getByText('Eliminar', { exact: true })).toBeVisible();
+  await expect(page.getByText('Reabrir')).toHaveCount(0);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 });
 
 test('recupera outbox, mensajes huérfanos y DLQ; conserva datos al recrear contenedores', async ({ request }) => {

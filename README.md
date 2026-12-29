@@ -45,10 +45,10 @@ docker compose up --build
 Con la aplicación en marcha, abrí **[localhost:8080](http://localhost:8080)**.
 
 1. Creá una cuenta con tu correo y una contraseña de al menos ocho caracteres y hasta 72 bytes UTF-8.
-2. Creá dos tareas. Asigná prioridad **Crítica** a una y **Media** a la otra.
-3. Marcá la primera como completada y pulsá **Disparar / Actualizar Reporte**. Con una cuenta nueva verás una pendiente, una completada y 50 % de completitud. La actualización es asíncrona: si el worker sigue procesando, repetí la consulta.
-4. Descargá el CSV o JSON. El tiempo promedio se calcula sobre tareas completadas. Las canceladas no entran en el denominador de la tasa de completitud.
-5. Eliminá una tarea y consultá el reporte de nuevo. La tarea sale del recuento; las notificaciones conservan el historial. Otra cuenta empieza con la lista y el reporte vacíos.
+2. En **Tablero**, pulsá **Nueva tarea** o la tecla `N`. Creá dos tareas: una **Crítica** y otra **Media**. Podés guardar con `Ctrl + Enter` o `⌘ + Enter`. Para editar, seleccioná el título de la tarjeta. Si cambiás la prioridad, el plazo se recalcula desde la creación original.
+3. Arrastrá la primera tarea a **Completadas** o elegí **Completar** en el menú de la tarjeta. Abrí **Analítica**. Con una cuenta nueva verás una pendiente, una completada y 50 % de progreso. La actualización es asíncrona: si todavía falta el último cambio, pulsá **Actualizar**.
+4. En **Exportar**, elegí CSV o JSON. El tiempo promedio se calcula sobre tareas completadas. Las canceladas no entran en el denominador del progreso.
+5. Volvé al tablero y eliminá una tarea desde su menú. La tarea sale del recuento y la actividad reciente conserva el historial. Cancelar, en cambio, conserva la tarjeta en **Canceladas** e impide reabrirla o editarla.
 
 | Recurso | Dirección |
 | --- | --- |
@@ -108,7 +108,7 @@ sequenceDiagram
 
 ### Consistencia y recuperación
 
-- **Contrato v2.** `GET /api/tasks` trae hasta 50 tareas ordenadas por fecha e ID descendentes. Para continuar, pasá `nextCursor` como parámetro `cursor` con los mismos filtros hasta recibir `null`. La web ofrece **Cargar más**. Para editar, cambiar el estado o eliminar, enviá `X-Task-Version` con el número `version` de la tarea leída. Si falta, recibís `400`; ante un `409`, refrescá la tarea y revisá los cambios antes de reintentar.
+- **Contrato v2.** `GET /api/tasks` trae hasta 50 tareas ordenadas por fecha e ID descendentes. Para continuar, pasá `nextCursor` como parámetro `cursor` con los mismos filtros hasta recibir `null`. Cada columna tiene su propio **Cargar más** y muestra `+` junto al recuento si quedan páginas. La búsqueda (`/`) consulta las páginas restantes y filtra por título o descripción en el navegador. Para editar, cambiar el estado o eliminar, enviá `X-Task-Version` con el número `version` de la tarea leída. Si falta, recibís `400`; ante un `409`, refrescá la tarea y revisá los cambios antes de reintentar.
 - **Creación.** En `POST /api/tasks`, enviá un `requestId` UUID por acción. La web lo reutiliza al reenviar el mismo formulario tras un error. Sin ese campo opcional cada envío crea una tarea. PostgreSQL conserva la clave por usuario incluso después del borrado. Si la tarea ya no existe o su contenido cambió, el reintento devuelve `409`.
 - **Reportes.** El panel usa `GET /analytics/summary`, que agrega las métricas en SQLite y trae las últimas 15 notificaciones. `GET /analytics/reports` descarga el detalle. El botón manual usa `POST /analytics/reports?summary_only=true`: si hay un bucket configurado, guarda el informe completo y devuelve solo el resumen.
 - **Transactional Outbox.** [PostgresTaskRepository](services/api/src/infrastructure/database/PostgresTaskRepository.ts) guarda la mutación y el evento en una sentencia SQL. Una versión obsoleta produce `409` y no genera otro evento. El [publicador](services/api/src/infrastructure/messaging/OutboxRelay.ts) procesa lotes de hasta 25 eventos. Si Redis falla, el lote queda pendiente en PostgreSQL. La API puede seguir aceptando cambios y su estado indica `degraded`.

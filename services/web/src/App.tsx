@@ -1,15 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ChartNoAxesColumn, ChevronDown, Columns3, LogOut } from 'lucide-react';
 import { apiClient, type AuthRequest } from './api/client';
 import { AnalyticsPanel } from './components/AnalyticsPanel';
 import { AuthView } from './components/AuthView';
 import { TaskBoard } from './components/TaskBoard';
-import type {
-  AnalyticsReport,
-  AuthResponse,
-  TaskItem,
-  TaskPriority,
-  TaskStatus
-} from './types';
+import { Brand } from './components/Brand';
+import { Menu } from './components/Menu';
+import type { AnalyticsReport, AuthResponse } from './types';
 
 const STORAGE_KEY = 'taskflow_session';
 
@@ -70,16 +67,7 @@ function Dashboard({ session, onLogout }: { session: AuthResponse; onLogout: () 
       window.removeEventListener('pageshow', checkSession);
     };
   }, [auth]);
-  const [tasks, setTasks] = useState<TaskItem[]>([]);
-  const [nextCursor, setNextCursor] = useState<string | null>(null);
-  const [revision, setRevision] = useState(0);
-  const [loadingTasks, setLoadingTasks] = useState(false);
-  const [changingTask, setChangingTask] = useState(false);
-  const [taskError, setTaskError] = useState<string | null>(null);
-
-  const [statusFilter, setStatusFilter] = useState<TaskStatus | ''>('');
-  const [priorityFilter, setPriorityFilter] = useState<TaskPriority | ''>('');
-
+  const [analytics, setAnalytics] = useState(false);
   const [report, setReport] = useState<AnalyticsReport | null>(null);
   const [loadingReport, setLoadingReport] = useState(false);
   const [downloadingFormat, setDownloadingFormat] = useState<'csv' | 'json' | null>(null);
@@ -87,27 +75,9 @@ function Dashboard({ session, onLogout }: { session: AuthResponse; onLogout: () 
   const [archiveError, setArchiveError] = useState<string | null>(null);
   const [archiving, setArchiving] = useState(false);
 
-  const tasksRequest = useRef(0);
   const reportRequest = useRef(0);
-  const fetchTasks = useCallback(async (cursor?: string) => {
-    const request = ++tasksRequest.current;
-    setLoadingTasks(true);
-    setTaskError(null);
-    try {
-      const page = await apiClient.listTasks(auth, { status: statusFilter, priority: priorityFilter, cursor });
-      if (request === tasksRequest.current) {
-        setTasks(previous => cursor ? previous.concat(page.data) : page.data);
-        setNextCursor(page.nextCursor);
-      }
-    } catch (err) {
-      if (request === tasksRequest.current) setTaskError(err instanceof Error ? err.message : 'Error al cargar tareas');
-    } finally {
-      if (request === tasksRequest.current) setLoadingTasks(false);
-    }
-  }, [auth, statusFilter, priorityFilter]);
 
   const fetchReport = useCallback(async (archive = false) => {
-    window.clearTimeout(refreshTimer.current);
     const request = ++reportRequest.current;
     setLoadingReport(true);
     setReportError(null);
@@ -119,7 +89,7 @@ function Dashboard({ session, onLogout }: { session: AuthResponse; onLogout: () 
       const nextReport = await apiClient.triggerAnalyticsReport(auth, archive);
       if (request === reportRequest.current) setReport(nextReport);
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Error al consultar Servicio B';
+      const message = err instanceof Error ? err.message : 'No se pudo obtener el reporte.';
       if (archive) setArchiveError(message);
       else if (request === reportRequest.current) setReportError(message);
     } finally {
@@ -129,51 +99,16 @@ function Dashboard({ session, onLogout }: { session: AuthResponse; onLogout: () 
   }, [auth]);
 
   useEffect(() => {
-    void fetchTasks();
-  }, [fetchTasks, revision]);
-
-  useEffect(() => {
     void fetchReport();
     return () => window.clearTimeout(refreshTimer.current);
   }, [fetchReport]);
 
   const refreshAfterChange = () => {
     if (auth.signal.aborted) return;
-    setRevision(current => current + 1);
     window.clearTimeout(refreshTimer.current);
     refreshTimer.current = window.setTimeout(() => {
       void fetchReport();
     }, 500);
-  };
-
-  const handleCreateTask = async (payload: {
-    requestId: string;
-    title: string;
-    description: string;
-    priority: TaskPriority;
-  }) => {
-    setTaskError(null);
-    try {
-      await apiClient.createTask(auth, payload);
-      refreshAfterChange();
-    } catch (err) {
-      setTaskError(err instanceof Error ? err.message : 'No se pudo crear la tarea');
-      throw err;
-    }
-  };
-
-  const changeTask = async (task: TaskItem, nextStatus?: TaskStatus) => {
-    setChangingTask(true);
-    setTaskError(null);
-    try {
-      if (nextStatus) await apiClient.updateTaskStatus(auth, task, nextStatus);
-      else await apiClient.deleteTask(auth, task);
-      refreshAfterChange();
-    } catch (err) {
-      setTaskError(err instanceof Error ? err.message : 'No se pudo modificar la tarea');
-    } finally {
-      setChangingTask(false);
-    }
   };
 
   const handleDownloadReport = async (format: 'csv' | 'json') => {
@@ -189,57 +124,43 @@ function Dashboard({ session, onLogout }: { session: AuthResponse; onLogout: () 
   };
 
   return (
-    <div className="app-shell">
-      <header className="topbar">
-        <div>
-          <h1>TaskFlow Architect</h1>
-          <span className="muted">
-            Sesion activa: {session.user.name} ({session.user.email})
-          </span>
+    <>
+      <header className="bar">
+        <div className="container topbar">
+          <Brand />
+          <nav aria-label="Principal">
+            <button aria-current={!analytics ? 'page' : undefined} onClick={() => setAnalytics(false)}>
+              <Columns3 /> Tablero
+            </button>
+            <button aria-current={analytics ? 'page' : undefined} onClick={() => {
+              setAnalytics(true);
+              if (!analytics && !loadingReport) void fetchReport();
+            }}>
+              <ChartNoAxesColumn /> Analítica
+            </button>
+          </nav>
+          <Menu label="Mi cuenta" className="profile" trigger={<>
+            <span className="avatar">{session.user.name.slice(0, 1).toUpperCase()}</span>
+            <span>{session.user.name}</span><ChevronDown />
+          </>}>
+            <small>{session.user.email}</small>
+            <button onClick={auth.onUnauthorized}><LogOut /> Cerrar sesión</button>
+          </Menu>
         </div>
-        <button type="button" className="btn btn-secondary" onClick={auth.onUnauthorized}>
-          Cerrar sesion
-        </button>
       </header>
-
-      {taskError && (
-        <div className="alert alert-error" role="alert">
-          <span>{taskError}</span>
-          <button type="button" className="btn-link" onClick={() => setTaskError(null)}>
-            Cerrar
-          </button>
+      <main className="container content">
+        <div hidden={analytics}>
+          <TaskBoard auth={auth} active={!analytics} onChange={refreshAfterChange} />
         </div>
-      )}
-
-      <main className="layout-grid">
-        <TaskBoard
-          tasks={tasks}
-          loading={loadingTasks}
-          changingTask={changingTask}
-          statusFilter={statusFilter}
-          priorityFilter={priorityFilter}
-          onFilterChange={({ status, priority }) => {
-            setTasks([]);
-            setNextCursor(null);
-            setStatusFilter(status);
-            setPriorityFilter(priority);
-          }}
-          onCreateTask={handleCreateTask}
-          onChangeStatus={changeTask}
-          onDeleteTask={changeTask}
-          onLoadMore={nextCursor ? () => fetchTasks(nextCursor) : undefined}
-          onRefresh={fetchTasks}
-        />
-
-        <AnalyticsPanel
+        {analytics && <AnalyticsPanel
           report={report}
           loading={loadingReport || archiving}
           downloading={downloadingFormat}
           error={archiveError || reportError}
           onTriggerReport={() => fetchReport(true)}
           onDownload={handleDownloadReport}
-        />
+        />}
       </main>
-    </div>
+    </>
   );
 }
