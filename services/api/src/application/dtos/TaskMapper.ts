@@ -8,6 +8,7 @@ import {
 } from '../strategies/SlaPolicyStrategy';
 
 export interface TaskResponseDto {
+  version: number;
   id: string;
   userId: string;
   title: string;
@@ -29,6 +30,7 @@ export function toTaskResponseDto(
 ): TaskResponseDto {
   const strategy = slaResolver.resolve(task.priority);
   return {
+    version: task.version,
     id: task.id,
     userId: task.userId,
     title: task.title,

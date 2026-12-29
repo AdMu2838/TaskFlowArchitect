@@ -44,7 +44,7 @@ docker compose up --build
 
 Con la aplicación en marcha, abrí **[localhost:8080](http://localhost:8080)**.
 
-1. Creá una cuenta con tu correo y una contraseña de al menos ocho caracteres.
+1. Creá una cuenta con tu correo y una contraseña de al menos ocho caracteres y hasta 72 bytes UTF-8.
 2. Creá dos tareas. Asigná prioridad **Crítica** a una y **Media** a la otra.
 3. Marcá la primera como completada y pulsá **Disparar / Actualizar Reporte**. Con una cuenta nueva verás una pendiente, una completada y 50 % de completitud. La actualización es asíncrona: si el worker sigue procesando, repetí la consulta.
 4. Descargá el CSV o JSON. El tiempo promedio se calcula sobre tareas completadas. Las canceladas no entran en el denominador de la tasa de completitud.
@@ -85,32 +85,36 @@ sequenceDiagram
     participant B as Worker
     participant S as SQLite
     U->>C: Completar tarea
-    C->>A: PATCH /api/tasks/{id}/status + JWT
+    C->>A: PATCH /api/tasks/{id}/status + JWT + X-Task-Version
     A->>P: Actualizar versión e insertar evento en outbox
     P-->>A: Operación confirmada
     A-->>C: 200 y tarea actualizada
     Note over A,R: Publicación independiente de la petición HTTP
-    A->>P: Bloquear lote de eventos pendientes
+    A->>P: Consultar lote pendiente desde la sesión líder
     A->>R: XADD task.completed
     alt Redis confirma la escritura
-        A->>P: Retirar lote publicado y confirmar
+        A->>P: Retirar lote publicado
         B->>R: XREADGROUP
         R-->>B: Evento con ID y versión
         B->>S: Guardar evento, tarea y notificación
         B->>R: XACK y XDEL
     else Redis no responde
-        A->>P: Deshacer retiro del lote y reintentar
+        A->>P: Conservar el lote para reintentar
     end
-    C->>B: POST /analytics/reports?format=json + JWT
+    C->>B: GET /analytics/summary + JWT
     B->>S: Consultar métricas del usuario
     B-->>C: Reporte y últimas notificaciones
 ```
 
 ### Consistencia y recuperación
 
+- **Contrato v2.** `GET /api/tasks` trae hasta 50 tareas ordenadas por fecha e ID descendentes. Para continuar, pasá `nextCursor` como parámetro `cursor` con los mismos filtros hasta recibir `null`. La web ofrece **Cargar más**. Para editar, cambiar el estado o eliminar, enviá `X-Task-Version` con el número `version` de la tarea leída. Si falta, recibís `400`; ante un `409`, refrescá la tarea y revisá los cambios antes de reintentar.
+- **Creación.** En `POST /api/tasks`, enviá un `requestId` UUID por acción. La web lo reutiliza al reenviar el mismo formulario tras un error. Sin ese campo opcional cada envío crea una tarea. PostgreSQL conserva la clave por usuario incluso después del borrado. Si la tarea ya no existe o su contenido cambió, el reintento devuelve `409`.
+- **Reportes.** El panel usa `GET /analytics/summary`, que agrega las métricas en SQLite y trae las últimas 15 notificaciones. `GET /analytics/reports` descarga el detalle. El botón manual usa `POST /analytics/reports?summary_only=true`: si hay un bucket configurado, guarda el informe completo y devuelve solo el resumen.
 - **Transactional Outbox.** [PostgresTaskRepository](services/api/src/infrastructure/database/PostgresTaskRepository.ts) guarda la mutación y el evento en una sentencia SQL. Una versión obsoleta produce `409` y no genera otro evento. El [publicador](services/api/src/infrastructure/messaging/OutboxRelay.ts) procesa lotes de hasta 25 eventos. Si Redis falla, el lote queda pendiente en PostgreSQL. La API puede seguir aceptando cambios y su estado indica `degraded`.
-- **Reintentos.** Si un proceso cae entre `XADD` y la confirmación en PostgreSQL, puede publicar dos veces. El [worker](services/analytics-worker/app/worker.py) conserva los identificadores procesados y la versión de cada tarea, también después de eliminarla. Así evita duplicar notificaciones o restaurar una tarea por un evento atrasado.
-- **Mensajes pendientes.** `XAUTOCLAIM` recupera entregas sin confirmar tras 60 segundos de inactividad. Al tercer intento, los mensajes con formato inválido pasan a `taskflow:events:dlq`. Los errores transitorios de almacenamiento se reintentan. El healthcheck devuelve `503` si el consumidor deja de ejecutarse.
+- **Réplicas.** La API aplica los archivos SQL en orden y registra cada uno en `schema_migrations` dentro de la misma transacción. Agregá migraciones con nombres nuevos. Un bloqueo de PostgreSQL coordina el arranque; otro elige una sesión para publicar eventos. Las demás réplicas intentan tomar el relevo cada dos segundos.
+- **Reintentos.** Si un proceso cae entre `XADD` y la confirmación en PostgreSQL, puede publicar dos veces. El [worker](services/analytics-worker/app/worker.py) conserva la versión más reciente por tarea, incluso después del borrado. Solo registra identificadores individuales para mensajes antiguos sin versión. Un borrado antiguo también deja una marca que impide restaurar la tarea con otro mensaje antiguo.
+- **Mensajes pendientes.** `XAUTOCLAIM` recupera entregas sin confirmar tras 60 segundos de inactividad. Al tercer intento, los mensajes con formato inválido pasan a `taskflow:events:dlq`. El consumidor reintenta fallos temporales al recuperar el grupo. Ante un fallo fatal se detiene el proceso para que el supervisor lo reinicie.
 - **Límite explícito.** Hay un solo grupo de consumo. Tras persistir cada evento, el worker lo confirma y retira del stream. Antes de añadir otro grupo habría que cambiar esa política. Perder Redis después de publicar o perder SQLite requiere reconciliar datos; la outbox no constituye un respaldo histórico.
 
 ## Decisiones de diseño
@@ -131,12 +135,13 @@ La API separa `domain`, `application`, `infrastructure` y `presentation`. El dom
 - Solo se publican puertos en `127.0.0.1`: Nginx `8080`, API `3000` y worker `8000`. Usá el gateway para aplicar sus límites por IP. Los accesos directos sirven para depuración. Los puertos se pueden cambiar en [`.env.example`](.env.example) copiándolo a `.env`.
 - `init-secrets` genera dos valores aleatorios independientes de 32 bytes. Los archivos quedan en volúmenes separados y se montan en solo lectura en sus consumidores. El worker no recibe la contraseña de PostgreSQL. También se pueden definir `POSTGRES_PASSWORD` y `JWT_SECRET` **antes del primer arranque**; cambiar un valor persistido requiere una rotación coordinada.
 - **Actualización desde una versión anterior:** si ya existe `pg_data`, configurá la contraseña vigente de PostgreSQL antes del primer inicio con la nueva versión. Generar otra clave no modifica una base ya inicializada. Conservá los volúmenes y hacé una copia antes de migrar. Un nuevo secreto JWT invalida las sesiones anteriores.
-- La API valida entradas con Zod y almacena contraseñas con bcrypt. La API y el worker validan JWT `HS256` y usan `sub` para limitar las consultas por usuario. El token dura 8 horas por defecto y el cliente lo conserva en `localStorage`.
+- **Migración a v2:** antes de actualizar, pausá las escrituras, dejá que se vacíen la outbox y las entregas pendientes de Redis, y respaldá PostgreSQL y SQLite. Actualizá primero el worker, después todas las API y finalmente la web. Recargá las pestañas antiguas: el contrato de escritura cambió. Revisá las cuentas creadas con la versión anterior: bcrypt no permite identificar por el hash qué claves superaban los 72 bytes. Avisá a los usuarios y coordiná el restablecimiento de esas claves por un canal verificado antes del cambio. No hay recuperación automática de contraseñas.
+- La API valida entradas con Zod y almacena contraseñas con bcrypt. La API y el worker validan JWT `HS256` y usan `sub` para limitar las consultas por usuario. `JWT_EXPIRES_IN` acepta un entero positivo de hasta seis cifras y unidad `s`, `m`, `h` o `d` (por defecto `8h`). La web conserva la sesión en `localStorage` y cierra las demás pestañas del mismo origen al salir o cambiar de cuenta. Un token copiado sigue vigente hasta su vencimiento.
 - [Nginx](infra/nginx/nginx.conf) limita autenticación a 15 peticiones/minuto por IP y tráfico general a 30/segundo, con ráfagas configuradas. Los tres servicios de aplicación se ejecutan sin privilegios de root.
 
 ### Aprovisionamiento de un servidor Linux
 
-El modo `provision-host` de [`scripts/setup.sh`](scripts/setup.sh) prepara un servidor Linux dedicado. Requiere Docker, Docker Compose, systemd y logrotate ya instalados. Para revisar las acciones sin permisos de administrador ni cambios en el sistema, ejecutá:
+El modo `provision-host` de [`scripts/setup.sh`](scripts/setup.sh) prepara un servidor Linux dedicado. Requiere Docker, Docker Compose y systemd ya instalados. Para revisar las acciones sin permisos de administrador ni cambios en el sistema, ejecutá:
 
 ```bash
 ./scripts/setup.sh provision-host --dry-run
@@ -146,8 +151,9 @@ La simulación muestra las acciones con el prefijo `[DRY-RUN]`. Al ejecutar el m
 
 1. Crea el grupo y el usuario de sistema `taskflow` si faltan. El usuario nuevo no tiene acceso a una consola interactiva.
 2. Instala Compose, los servicios, los scripts y Nginx en `/opt/taskflow`. El directorio pertenece a `root:taskflow` y tiene permisos `0750`. Copia el `.env` de origen solo si existe y el destino aún no tiene uno.
-3. Crea `/var/log/taskflow` y configura logrotate para rotar a diario los archivos `*.log` de ese directorio, comprimirlos y conservar 14 rotaciones. Los logs de los contenedores se consultan con `docker compose logs` desde `/opt/taskflow`.
-4. Instala y habilita `taskflow.service` para los próximos arranques. La unidad ejecuta Compose en `/opt/taskflow` al iniciar o detener el servicio.
+3. Instala y habilita `taskflow.service` para los próximos arranques. La unidad ejecuta Compose en `/opt/taskflow` al iniciar o detener el servicio.
+
+Compose configura el controlador `local` de Docker con hasta cinco archivos de 10 MB por contenedor. Consultá los registros con `docker compose logs` desde `/opt/taskflow`. Los contenedores existentes toman el cambio al recrearse.
 
 Para aplicar los cambios, iniciar el servicio por primera vez y comprobar su estado:
 
@@ -194,12 +200,12 @@ Si ya tenés Chromium y las dependencias de `services/web` instaladas, podés ej
 
 **Qué ocurre durante la ejecución:**
 
-1. Crea un proyecto Compose con nombre único `taskflow-test-…`, puertos dinámicos y volúmenes propios. Ignora el `.env` local y reduce a un segundo el tiempo de espera para recuperar mensajes pendientes.
-2. Construye las imágenes, arranca los contenedores y espera hasta 180 segundos a que los servicios estén listos. Después detecta el puerto del gateway y ejecuta [tres pruebas de Playwright](services/web/tests/stack.spec.ts).
-3. Comprueba el registro, la recuperación ante un error de formulario, la gestión de tareas, la descarga del CSV y el aislamiento entre sesiones. **Detiene Redis y el worker del entorno de prueba** para verificar que se recuperan los eventos pendientes. También comprueba la cola de mensajes inválidos y la persistencia al recrear contenedores.
+1. Crea un proyecto Compose con nombre único `taskflow-test-…`, dos réplicas de la API, puertos dinámicos y volúmenes propios. Ignora el `.env` local y reduce a un segundo el tiempo de espera para recuperar mensajes pendientes.
+2. Construye las imágenes, arranca los contenedores y espera hasta 180 segundos a que los servicios estén listos. Después detecta el puerto del gateway y ejecuta [cinco pruebas de Playwright](services/web/tests/stack.spec.ts).
+3. Comprueba el registro, reintentos tras perder una respuesta, filtros, archivos, descargas, cierre entre pestañas y escrituras concurrentes sobre PostgreSQL. **Detiene Redis y el worker del entorno de prueba** para verificar que se recuperan los eventos pendientes. También comprueba la cola de mensajes inválidos y la persistencia al recrear contenedores.
 4. Al salir, incluso si falla una prueba, elimina los contenedores, las redes y los volúmenes del proyecto temporal. Los datos del entorno de desarrollo se conservan.
 
-**Resultado esperado:** Playwright muestra `3 passed`. Si falla, el script devuelve un código distinto de cero y muestra las últimas 25 líneas de logs de la API, el worker y el gateway antes de limpiar el entorno.
+**Resultado esperado:** Playwright muestra `5 passed`. Si falla, el script devuelve un código distinto de cero y muestra las últimas 25 líneas de logs de la API, el worker y el gateway antes de limpiar el entorno.
 
 ## Producción en AWS
 
@@ -212,6 +218,6 @@ La propuesta de producción usa dos zonas de disponibilidad y los valores predet
 ## Qué mejoraría con una semana más
 
 1. **Recuperación ante pérdida de datos:** reconstruir la vista desde una instantánea versionada y probar restauraciones. Medir la antigüedad de la outbox y alertar por mensajes en la DLQ.
-2. **Escalado:** migrar SQLite a un almacén administrado del worker y paginar las consultas. Hoy hay un único escritor y el reporte carga todas las tareas del usuario.
+2. **Escalado:** migrar SQLite a un almacén administrado del worker y generar las exportaciones por partes. Hoy hay un único escritor y el informe detallado carga todas las tareas del usuario.
 3. **Sesiones:** reducir la vida del token de acceso, incorporar renovación con rotación y revocación, y revisar la protección frente a XSS y CSRF.
 4. **Operación:** automatizar despliegues con OIDC, separar las migraciones del arranque de la API y ensayar una reversión en staging.

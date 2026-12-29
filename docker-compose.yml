@@ -1,5 +1,12 @@
+x-logging: &logging
+  driver: local
+  options:
+    max-size: "10m"
+    max-file: "5"
+
 services:
   init-secrets:
+    logging: *logging
     image: docker.io/library/node:22-alpine
     user: "0:1000"
     network_mode: none
@@ -13,6 +20,7 @@ services:
     command: ["node", "/init-secrets.cjs"]
 
   postgres:
+    logging: *logging
     image: docker.io/library/postgres:16-alpine
     restart: unless-stopped
     environment:
@@ -34,6 +42,7 @@ services:
       retries: 10
 
   redis:
+    logging: *logging
     image: docker.io/library/redis:7-alpine
     restart: unless-stopped
     command: ["redis-server", "--appendonly", "yes", "--maxmemory", "128mb", "--maxmemory-policy", "noeviction"]
@@ -48,6 +57,7 @@ services:
       retries: 10
 
   api:
+    logging: *logging
     build:
       context: ./services/api
       dockerfile: Dockerfile
@@ -77,13 +87,13 @@ services:
       - data_net
 
   analytics-worker:
+    logging: *logging
     build:
       context: ./services/analytics-worker
       dockerfile: Dockerfile
       target: runner
     restart: unless-stopped
     environment:
-      ANALYTICS_PORT: 8000
       REDIS_URL: redis://redis:6379
       REDIS_STREAM_KEY: ${REDIS_STREAM_KEY:-taskflow:events}
       REDIS_CONSUMER_GROUP: ${REDIS_CONSUMER_GROUP:-analytics_workers}
@@ -106,6 +116,7 @@ services:
       - data_net
 
   web:
+    logging: *logging
     build:
       context: ./services/web
       dockerfile: Dockerfile
@@ -114,6 +125,7 @@ services:
       - edge_net
 
   gateway:
+    logging: *logging
     image: docker.io/library/nginx:1.27-alpine
     restart: unless-stopped
     ports:

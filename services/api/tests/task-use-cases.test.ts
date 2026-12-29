@@ -43,7 +43,8 @@ describe('Task Use Cases & Domain Event Emission', () => {
       priority: 'high'
     });
 
-    await updateStatus.execute({
+    const completed = await updateStatus.execute({
+      version: created.version,
       userId: 'user-abc',
       taskId: created.id,
       status: 'completed'
@@ -51,6 +52,7 @@ describe('Task Use Cases & Domain Event Emission', () => {
 
     // Segunda llamada con el mismo estado no debe emitir otro evento
     await updateStatus.execute({
+      version: completed.version,
       userId: 'user-abc',
       taskId: created.id,
       status: 'completed'
@@ -63,7 +65,7 @@ describe('Task Use Cases & Domain Event Emission', () => {
 
   it('rechaza una escritura concurrente sin registrar otro evento', async () => {
     const { id } = await createTask.execute({ userId: 'owner', title: 'Revisar tarea' });
-    const change = () => updateStatus.execute({ taskId: id, userId: 'owner', status: 'completed' });
+    const change = () => updateStatus.execute({ taskId: id, version: 1, userId: 'owner', status: 'completed' });
     const results = await Promise.allSettled([change(), change()]);
     expect(results.find(r => r.status === 'rejected')?.reason).toBeInstanceOf(ConflictError);
     expect(taskRepo.events.map(e => e.task.version)).toEqual([1, 2]);
@@ -77,12 +79,13 @@ describe('Task Use Cases & Domain Event Emission', () => {
 
     await expect(
       updateStatus.execute({
+        version: created.version,
         userId: 'other-user',
         taskId: created.id,
         status: 'completed'
       })
     ).rejects.toThrow(ForbiddenError);
 
-    await expect(deleteTask.execute('other-user', created.id)).rejects.toThrow(ForbiddenError);
+    await expect(deleteTask.execute('other-user', created.id, created.version)).rejects.toThrow(ForbiddenError);
   });
 });

@@ -16,6 +16,10 @@ export function AuthView({ onAuthenticated }: AuthViewProps) {
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (new TextEncoder().encode(password).length > 72) {
+      setError('La contraseña supera el límite de 72 bytes UTF-8');
+      return;
+    }
     setSubmitting(true);
     setError(null);
 
@@ -108,12 +112,14 @@ export function AuthView({ onAuthenticated }: AuthViewProps) {
               type="password"
               required
               minLength={mode === 'register' ? 8 : 1}
+              aria-describedby="password-limit"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="Minimo 8 caracteres"
               disabled={submitting}
             />
           </label>
+          <small id="password-limit">Máximo 72 bytes UTF-8. Algunos caracteres ocupan varios bytes.</small>
 
           <div className="row-actions">
             <button type="submit" className="btn btn-primary" disabled={submitting}>

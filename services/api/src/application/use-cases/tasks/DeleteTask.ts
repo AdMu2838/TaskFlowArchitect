@@ -9,13 +9,14 @@ export class DeleteTaskUseCase {
     private readonly slaResolver: SlaStrategyResolver
   ) {}
 
-  public async execute(userId: string, taskId: string, now: Date = new Date()): Promise<void> {
+  public async execute(userId: string, taskId: string, version: number, now: Date = new Date()): Promise<void> {
     const task = await this.taskRepo.findById(taskId);
     if (!task) {
       throw new NotFoundError('Tarea');
     }
 
     task.ensureOwnedBy(userId);
+    task.ensureVersion(version);
     const strategy = this.slaResolver.resolve(task.priority);
     await this.taskRepo.commit(task, buildTaskEvent('task.deleted', task, strategy, now));
   }

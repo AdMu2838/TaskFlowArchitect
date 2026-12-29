@@ -83,7 +83,7 @@ def create_app(
             except RedisError:
                 redis_status = "down"
 
-        sqlite_ok = store.ping()
+        sqlite_ok = await asyncio.to_thread(store.ping)
         healthy = sqlite_ok and (not enable_worker or (
             redis_status == "up" and consumer is not None and consumer.is_running
         ))
@@ -99,26 +99,30 @@ def create_app(
             },
         }
 
+    @app.get("/analytics/summary")
+    def summary(request: Request, user: AuthenticatedUser = Depends(get_current_user)):
+        return request.app.state.store.build_user_metrics(user.user_id, details=False)
+
     @app.get("/analytics/reports")
     @app.post("/analytics/reports")
-    async def generate_report(
+    def generate_report(
         request: Request,
         format: Literal["json", "csv"] = Query(default="json"),
+        summary_only: bool = False,
         user: AuthenticatedUser = Depends(get_current_user),
     ):
-        exporter = EXPORTERS.get(format)
-        if exporter is None:
-            raise HTTPException(status_code=400, detail="Formato no soportado")
-
+        exporter = EXPORTERS[format]
         store: AnalyticsStore = request.app.state.store
-        report_data = store.build_user_metrics(user.user_id)
+        archive = request.method == "POST" and settings.reports_s3_bucket
+        report_data = store.build_user_metrics(user.user_id, details=bool(archive) or not summary_only)
 
+        if summary_only and not archive:
+            return report_data
         body = exporter.export(report_data)
-        if request.method == "POST" and settings.reports_s3_bucket:
+        if archive:
             from botocore.exceptions import BotoCoreError, ClientError
             try:
-                await asyncio.to_thread(
-                    request.app.state.s3.put_object,
+                request.app.state.s3.put_object(
                     Bucket=settings.reports_s3_bucket,
                     Key=f"reports/{user.user_id}/{uuid4()}.{exporter.file_extension}",
                     Body=body.encode("utf-8"),
@@ -126,6 +130,9 @@ def create_app(
                 )
             except (ClientError, BotoCoreError) as exc:
                 raise HTTPException(status_code=503, detail="No se pudo archivar el reporte") from exc
+        if summary_only:
+            del report_data["tasks"]
+            return report_data
         return Response(
             content=body,
             media_type=exporter.content_type,
@@ -134,13 +141,12 @@ def create_app(
         )
 
     @app.get("/analytics/notifications")
-    async def list_notifications(
+    def list_notifications(
         request: Request,
         user: AuthenticatedUser = Depends(get_current_user),
     ):
         store: AnalyticsStore = request.app.state.store
-        metrics = store.build_user_metrics(user.user_id)
-        return {"data": metrics["recentNotifications"]}
+        return {"data": store.recent_notifications(user.user_id)}
 
     return app
 

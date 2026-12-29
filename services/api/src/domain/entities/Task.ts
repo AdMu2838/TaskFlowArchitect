@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
+  ConflictError,
   ForbiddenError,
   InvalidStateTransitionError,
   ValidationError
@@ -120,6 +121,22 @@ export class Task {
     if (this.props.userId !== requesterId) {
       throw new ForbiddenError('No puedes acceder ni modificar tareas de otro usuario');
     }
+  }
+
+  public ensureVersion(expected: number): void {
+    if (this.version !== expected) throw new ConflictError('La tarea cambió. Actualiza la lista.');
+  }
+
+  public committed(): Task {
+    return new Task({ ...this.props, version: this.version + 1 });
+  }
+
+  public replayCreation(saved: Task | null): Task {
+    if (!saved || saved.userId !== this.userId || saved.title !== this.title ||
+        saved.description !== this.description || saved.priority !== this.priority) {
+      throw new ConflictError('La solicitud ya se usó. Actualiza la lista.');
+    }
+    return saved;
   }
 
   public transitionTo(nextStatus: TaskStatus, now: Date = new Date()): boolean {

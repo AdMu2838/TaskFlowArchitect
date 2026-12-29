@@ -2,7 +2,7 @@
 # TaskFlow Architect — Script de aprovisionamiento, permisos Linux y operacion local.
 # Modos:
 #   ./scripts/setup.sh init                       Genera .env seguro (chmod 600) y verifica puertos/dependencias.
-#   ./scripts/setup.sh provision-host [--dry-run] Hardening Linux (usuario de sistema, permisos, logrotate, systemd).
+#   ./scripts/setup.sh provision-host [--dry-run] Hardening Linux (usuario de sistema, permisos, systemd).
 #   ./scripts/setup.sh validate                   Valida sintaxis de nginx.conf y docker-compose.yml.
 
 set -euo pipefail
@@ -13,7 +13,6 @@ ENV_EXAMPLE="${PROJECT_ROOT}/.env.example"
 APP_USER="taskflow"
 APP_GROUP="taskflow"
 INSTALL_DIR="/opt/taskflow"
-LOG_DIR="/var/log/taskflow"
 
 log_info()  { printf '[INFO]  %s\n' "$*"; }
 log_warn()  { printf '[WARN]  %s\n' "$*" >&2; }
@@ -127,29 +126,7 @@ cmd_provision_host() {
                 -cf - services scripts infra/nginx | tar --no-same-owner -C "${INSTALL_DIR}" -xf -
         fi
     fi
-    run_or_echo "${dry_run}" install -d -m 0750 -o "${APP_USER}" -g "${APP_GROUP}" "${LOG_DIR}"
-
-    # 3. Politica de rotacion de logs (logrotate)
-    local logrotate_conf="/etc/logrotate.d/taskflow"
-    if [[ "${dry_run}" == "true" ]]; then
-        printf '[DRY-RUN] Escribir politica logrotate en %s (daily, rotate 14, compress, create 0640 %s %s)\n' \
-            "${logrotate_conf}" "${APP_USER}" "${APP_GROUP}"
-    else
-        cat > "${logrotate_conf}" <<EOF
-${LOG_DIR}/*.log {
-    daily
-    missingok
-    rotate 14
-    compress
-    delaycompress
-    notifempty
-    create 0640 ${APP_USER} ${APP_GROUP}
-}
-EOF
-        chmod 0644 "${logrotate_conf}"
-    fi
-
-    # 4. Unidad systemd para arranque automatico del stack contenedorizado
+    # 3. Unidad systemd para arranque automatico del stack contenedorizado
     local systemd_unit="/etc/systemd/system/taskflow.service"
     if [[ "${dry_run}" == "true" ]]; then
         printf '[DRY-RUN] Instalar unidad systemd en %s y ejecutar systemctl daemon-reload && systemctl enable taskflow.service\n' \
@@ -211,7 +188,7 @@ Uso: $0 [comando]
 
 Comandos:
   init                      Genera .env con secretos aleatorios (chmod 600) y revisa puertos (por defecto).
-  provision-host [--dry-run] Configura usuario de sistema Linux, permisos 0750, logrotate y systemd.
+  provision-host [--dry-run] Configura usuario de sistema Linux, permisos 0750 y systemd.
   validate                  Valida sintaxis de infra/nginx/nginx.conf y docker-compose.yml.
 EOF
 }

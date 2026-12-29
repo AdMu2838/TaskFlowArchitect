@@ -13,5 +13,5 @@ cleanup() {
     compose down -v --rmi local --remove-orphans
 }
 trap cleanup EXIT
-compose up -d --build --wait --wait-timeout 180
+compose up -d --build --scale api=2 --wait --wait-timeout 180
 TASKFLOW_URL="http://$(compose port gateway 80)" npm --prefix services/web run test:e2e

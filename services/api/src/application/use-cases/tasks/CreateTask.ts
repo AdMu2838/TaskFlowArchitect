@@ -4,6 +4,7 @@ import { buildTaskEvent, TaskResponseDto, toTaskResponseDto } from '../../dtos/T
 import { SlaStrategyResolver } from '../../strategies/SlaPolicyStrategy';
 
 export interface CreateTaskInput {
+  requestId?: string;
   userId: string;
   title: string;
   description?: string;
@@ -32,8 +33,8 @@ export class CreateTaskUseCase {
       now
     });
 
-    await this.taskRepo.commit(task, buildTaskEvent('task.created', task, strategy, now));
+    const saved = await this.taskRepo.commit(task, buildTaskEvent('task.created', task, strategy, now), input.requestId);
 
-    return toTaskResponseDto(task, this.slaResolver, now);
+    return toTaskResponseDto(saved, this.slaResolver, now);
   }
 }

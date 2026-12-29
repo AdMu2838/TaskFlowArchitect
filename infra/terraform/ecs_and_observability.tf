@@ -22,6 +22,63 @@ resource "aws_lb" "main" {
   subnets            = aws_subnet.public[*].id
 }
 
+resource "aws_wafv2_web_acl" "auth" {
+  name  = "${local.name_prefix}-auth"
+  scope = "REGIONAL"
+
+  default_action {
+    allow {}
+  }
+
+  rule {
+    name     = "auth-per-ip"
+    priority = 1
+    action {
+      block {
+        custom_response {
+          response_code = 429
+        }
+      }
+    }
+    statement {
+      rate_based_statement {
+        aggregate_key_type    = "IP"
+        limit                 = 15
+        evaluation_window_sec = 60
+        scope_down_statement {
+          byte_match_statement {
+            positional_constraint = "STARTS_WITH"
+            search_string         = "/api/auth/"
+            field_to_match {
+              uri_path {}
+            }
+            text_transformation {
+              priority = 0
+              type     = "LOWERCASE"
+            }
+          }
+        }
+      }
+    }
+    visibility_config {
+      cloudwatch_metrics_enabled = true
+      metric_name                = "${local.name_prefix}-auth-per-ip"
+      sampled_requests_enabled   = false
+    }
+  }
+
+  visibility_config {
+    cloudwatch_metrics_enabled = true
+    metric_name                = "${local.name_prefix}-auth"
+    sampled_requests_enabled   = false
+  }
+}
+
+resource "aws_wafv2_web_acl_association" "auth" {
+  resource_arn = aws_lb.main.arn
+  web_acl_arn  = aws_wafv2_web_acl.auth.arn
+}
+
 resource "aws_lb_target_group" "api" {
   name        = "${local.name_prefix}-api-tg"
   port        = 3000
@@ -99,6 +156,7 @@ resource "aws_lb_listener" "https" {
 }
 
 resource "aws_lb_listener_rule" "api" {
+  depends_on   = [aws_wafv2_web_acl_association.auth]
   listener_arn = aws_lb_listener.https.arn
   priority     = 10
 
@@ -203,7 +261,6 @@ resource "aws_ecs_task_definition" "worker" {
         { containerPort = 8000, protocol = "tcp" }
       ]
       environment = [
-        { name = "ANALYTICS_PORT", value = "8000" },
         { name = "ANALYTICS_DB_PATH", value = "/data/analytics.sqlite3" },
         { name = "REDIS_URL", value = "rediss://${aws_elasticache_replication_group.redis.primary_endpoint_address}:6379" },
         { name = "REDIS_STREAM_KEY", value = "taskflow:events" },

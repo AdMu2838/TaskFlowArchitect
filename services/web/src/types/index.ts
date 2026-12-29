@@ -22,6 +22,7 @@ export interface AuthResponse {
 }
 
 export interface TaskItem {
+  version: number;
   id: string;
   userId: string;
   title: string;

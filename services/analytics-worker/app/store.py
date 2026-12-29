@@ -7,21 +7,13 @@ import threading
 from typing import Any
 
 
-def _parse_iso(value: str | None) -> datetime | None:
-    if not value:
-        return None
-    normalized = value.replace("Z", "+00:00")
-    return datetime.fromisoformat(normalized)
-
-
 class AnalyticsStore:
     """Almacen local de proyecciones de analitica y bitacora de notificaciones."""
 
     def __init__(self, db_path: str) -> None:
-        self._db_path = db_path
         if db_path != ":memory:":
             Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
@@ -49,6 +41,16 @@ class AnalyticsStore:
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_proj_user ON task_projections(user_id);
+
+                CREATE TEMP VIEW metrics AS
+                SELECT *,
+                    CASE WHEN status = 'completed' AND completed_at IS NOT NULL THEN
+                        round(max(0, round((julianday(completed_at) - julianday(created_at)) * 86400000) / 1000.0), 2)
+                    END AS seconds,
+                    CASE WHEN status = 'completed' AND completed_at IS NOT NULL THEN
+                        julianday(completed_at) <= julianday(sla_deadline)
+                    END AS on_time
+                FROM task_projections;
 
                 CREATE TABLE IF NOT EXISTS task_versions (
                     task_id TEXT PRIMARY KEY,
@@ -82,26 +84,22 @@ class AnalyticsStore:
         now_iso = datetime.now(timezone.utc).isoformat()
 
         with self._lock, self._conn:
-            existing = self._conn.execute(
-                "SELECT 1 FROM processed_events WHERE event_id = ?",
-                (event_id,),
-            ).fetchone()
-            if existing:
-                return None
-
-            self._conn.execute(
-                "INSERT INTO processed_events (event_id, event_type, processed_at) VALUES (?, ?, ?)",
-                (event_id, event_type, now_iso),
-            )
-
             # La versión sobrevive al borrado para que un reintento tardío no recree la tarea.
             version = task.get("version", 0)
             previous = self._conn.execute(
                 "SELECT version FROM task_versions WHERE task_id = ?", (task["id"],)
             ).fetchone()
-            if previous and previous["version"] >= version:
+            if previous and (previous["version"] == 0 or previous["version"] >= version):
                 return None
-            if version:
+            if not version:
+                # Solo los mensajes antiguos necesitan deduplicación por identificador.
+                inserted = self._conn.execute(
+                    "INSERT OR IGNORE INTO processed_events VALUES (?, ?, ?)",
+                    (event_id, event_type, now_iso),
+                )
+                if not inserted.rowcount and event_type != "task.deleted":
+                    return None
+            if version or event_type == "task.deleted":
                 self._conn.execute(
                     "INSERT OR REPLACE INTO task_versions VALUES (?, ?)", (task["id"], version)
                 )
@@ -183,30 +181,38 @@ class AnalyticsStore:
 
             return notification
 
-    def build_user_metrics(self, user_id: str) -> dict[str, Any]:
+    def recent_notifications(self, user_id: str) -> list[dict[str, Any]]:
         with self._lock:
-            task_rows = self._conn.execute(
+            rows = self._conn.execute(
                 """
-                SELECT task_id, title, status, priority, sla_deadline,
-                       created_at, updated_at, completed_at
-                FROM task_projections
-                WHERE user_id = ?
-                ORDER BY created_at DESC
-                """,
-                (user_id,),
-            ).fetchall()
-
-            notif_rows = self._conn.execute(
-                """
-                SELECT id, event_type, channel, task_id, task_title,
-                       priority, message, dispatched_at
+                SELECT id, event_type AS eventType, channel, task_id AS taskId, task_title AS taskTitle,
+                       priority, message, dispatched_at AS dispatchedAt
                 FROM notifications
                 WHERE user_id = ?
                 ORDER BY id DESC
                 LIMIT 15
                 """,
                 (user_id,),
+            )
+            return [dict(row) for row in rows]
+
+    def build_user_metrics(self, user_id: str, *, details: bool = True) -> dict[str, Any]:
+        with self._lock:
+            groups = self._conn.execute(
+                """SELECT status, priority, count(*) AS n, count(seconds) AS samples,
+                          sum(seconds) AS duration, sum(on_time) AS compliant
+                   FROM metrics WHERE user_id = ? GROUP BY status, priority""",
+                (user_id,),
             ).fetchall()
+            notifications = self.recent_notifications(user_id)
+            if details:
+                task_rows = self._conn.execute(
+                    """SELECT task_id AS taskId, title, status, priority, sla_deadline AS slaDeadline,
+                              created_at AS createdAt, completed_at AS completedAt,
+                              seconds AS resolutionSeconds, on_time AS withinSla
+                       FROM metrics WHERE user_id = ? ORDER BY created_at DESC, task_id DESC""",
+                    (user_id,),
+                ).fetchall()
 
         counts = {
             "pending": 0,
@@ -221,48 +227,16 @@ class AnalyticsStore:
             "critical": 0,
         }
 
-        resolution_seconds_list: list[float] = []
-        completed_within_sla = 0
-        projected_tasks: list[dict[str, Any]] = []
+        samples = completed_within_sla = 0
+        duration = 0.0
+        for row in groups:
+            counts[row["status"]] += row["n"]
+            by_priority[row["priority"]] += row["n"]
+            samples += row["samples"]
+            duration += row["duration"] or 0
+            completed_within_sla += row["compliant"] or 0
 
-        for row in task_rows:
-            status = row["status"]
-            priority = row["priority"]
-            if status in counts:
-                counts[status] += 1
-            if priority in by_priority:
-                by_priority[priority] += 1
-
-            created_dt = _parse_iso(row["created_at"])
-            completed_dt = _parse_iso(row["completed_at"])
-            deadline_dt = _parse_iso(row["sla_deadline"])
-
-            res_seconds: float | None = None
-            within_sla: bool | None = None
-
-            if status == "completed" and created_dt and completed_dt:
-                res_seconds = round(max(0.0, (completed_dt - created_dt).total_seconds()), 2)
-                resolution_seconds_list.append(res_seconds)
-                if deadline_dt:
-                    within_sla = completed_dt <= deadline_dt
-                    if within_sla:
-                        completed_within_sla += 1
-
-            projected_tasks.append(
-                {
-                    "taskId": row["task_id"],
-                    "title": row["title"],
-                    "status": status,
-                    "priority": priority,
-                    "slaDeadline": row["sla_deadline"],
-                    "createdAt": row["created_at"],
-                    "completedAt": row["completed_at"],
-                    "resolutionSeconds": res_seconds,
-                    "withinSla": within_sla,
-                }
-            )
-
-        total = len(task_rows)
+        total = sum(counts.values())
         active_denominator = total - counts["cancelled"]
         completion_rate = (
             round((counts["completed"] / active_denominator) * 100.0, 2)
@@ -270,35 +244,17 @@ class AnalyticsStore:
             else 0.0
         )
 
-        avg_res_seconds = (
-            round(sum(resolution_seconds_list) / len(resolution_seconds_list), 2)
-            if resolution_seconds_list
-            else None
-        )
+        avg_res_seconds = round(duration / samples, 2) if samples else None
         avg_res_minutes = (
             round(avg_res_seconds / 60.0, 2) if avg_res_seconds is not None else None
         )
         sla_compliance_rate = (
-            round((completed_within_sla / len(resolution_seconds_list)) * 100.0, 2)
-            if resolution_seconds_list
+            round((completed_within_sla / samples) * 100.0, 2)
+            if samples
             else None
         )
 
-        notifications = [
-            {
-                "id": r["id"],
-                "eventType": r["event_type"],
-                "channel": r["channel"],
-                "taskId": r["task_id"],
-                "taskTitle": r["task_title"],
-                "priority": r["priority"],
-                "message": r["message"],
-                "dispatchedAt": r["dispatched_at"],
-            }
-            for r in notif_rows
-        ]
-
-        return {
+        result = {
             "generatedAt": datetime.now(timezone.utc).isoformat(),
             "summary": {
                 "totalTasks": total,
@@ -313,8 +269,14 @@ class AnalyticsStore:
             },
             "byPriority": by_priority,
             "recentNotifications": notifications,
-            "tasks": projected_tasks,
         }
+        if details:
+            tasks = [dict(row) for row in task_rows]
+            for task in tasks:
+                if task["withinSla"] is not None:
+                    task["withinSla"] = bool(task["withinSla"])
+            result["tasks"] = tasks
+        return result
 
     def ping(self) -> bool:
         with self._lock:

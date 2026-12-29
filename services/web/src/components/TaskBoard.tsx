@@ -1,20 +1,22 @@
-import { FormEvent, useState } from 'react';
+import { FormEvent, useRef, useState } from 'react';
 import type { TaskItem, TaskPriority, TaskStatus } from '../types';
 
 interface TaskBoardProps {
   tasks: TaskItem[];
   loading: boolean;
-  busyTaskId: string | null;
+  changingTask: boolean;
   statusFilter: TaskStatus | '';
   priorityFilter: TaskPriority | '';
   onFilterChange: (next: { status: TaskStatus | ''; priority: TaskPriority | '' }) => void;
   onCreateTask: (payload: {
+    requestId: string;
     title: string;
     description: string;
     priority: TaskPriority;
   }) => Promise<void>;
-  onChangeStatus: (taskId: string, nextStatus: TaskStatus) => Promise<void>;
-  onDeleteTask: (taskId: string) => Promise<void>;
+  onChangeStatus: (task: TaskItem, nextStatus: TaskStatus) => Promise<void>;
+  onDeleteTask: (task: TaskItem) => Promise<void>;
+  onLoadMore?: () => Promise<void>;
   onRefresh: () => Promise<void>;
 }
 
@@ -42,26 +44,32 @@ const NEXT_TRANSITIONS: Record<TaskStatus, TaskStatus[]> = {
 export function TaskBoard({
   tasks,
   loading,
-  busyTaskId,
+  changingTask,
   statusFilter,
   priorityFilter,
   onFilterChange,
   onCreateTask,
   onChangeStatus,
   onDeleteTask,
+  onLoadMore,
   onRefresh
 }: TaskBoardProps) {
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [priority, setPriority] = useState<TaskPriority>('medium');
   const [creating, setCreating] = useState(false);
+  const pending = useRef<{ body: string; requestId: string } | null>(null);
 
   const handleCreate = async (e: FormEvent) => {
     e.preventDefault();
     if (!title.trim()) return;
     setCreating(true);
     try {
-      await onCreateTask({ title: title.trim(), description: description.trim(), priority });
+      const payload = { title: title.trim(), description: description.trim(), priority };
+      const body = JSON.stringify(payload);
+      if (pending.current?.body !== body) pending.current = { body, requestId: crypto.randomUUID() };
+      await onCreateTask({ ...payload, requestId: pending.current.requestId });
+      pending.current = null;
       setTitle('');
       setDescription('');
       setPriority('medium');
@@ -180,7 +188,6 @@ export function TaskBoard({
         ) : (
           <ul className="task-list">
             {tasks.map((task) => {
-              const isBusy = busyTaskId === task.id;
               const transitions = NEXT_TRANSITIONS[task.status];
 
               return (
@@ -208,8 +215,8 @@ export function TaskBoard({
                         key={nextStatus}
                         type="button"
                         className="btn btn-small btn-secondary"
-                        disabled={isBusy}
-                        onClick={() => void onChangeStatus(task.id, nextStatus)}
+                        disabled={changingTask || loading}
+                        onClick={() => void onChangeStatus(task, nextStatus)}
                       >
                         Pasar a {STATUS_LABELS[nextStatus]}
                       </button>
@@ -217,8 +224,8 @@ export function TaskBoard({
                     <button
                       type="button"
                       className="btn btn-small btn-danger"
-                      disabled={isBusy}
-                      onClick={() => void onDeleteTask(task.id)}
+                      disabled={changingTask || loading}
+                      onClick={() => void onDeleteTask(task)}
                     >
                       Eliminar
                     </button>
@@ -227,6 +234,11 @@ export function TaskBoard({
               );
             })}
           </ul>
+        )}
+        {onLoadMore && (
+          <button type="button" className="btn btn-secondary" disabled={loading} onClick={() => void onLoadMore()}>
+            Cargar más
+          </button>
         )}
       </div>
     </section>

@@ -33,6 +33,7 @@ interface RequestOptions {
   method?: 'GET' | 'POST' | 'PATCH' | 'DELETE';
   auth?: AuthRequest;
   body?: unknown;
+  version?: number;
 }
 
 async function fetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
@@ -85,6 +86,7 @@ async function requestJson<T>(url: string, options: RequestOptions = {}): Promis
   if (options.auth) {
     headers.Authorization = `Bearer ${options.auth.token}`;
   }
+  if (options.version !== undefined) headers['X-Task-Version'] = String(options.version);
 
   const res = await fetchWithTimeout(url, {
     method: options.method ?? 'GET',
@@ -122,20 +124,20 @@ export const apiClient = {
 
   listTasks(
     auth: AuthRequest,
-    filters: { status?: TaskStatus | ''; priority?: TaskPriority | '' }
-  ): Promise<TaskItem[]> {
+    filters: { status?: TaskStatus | ''; priority?: TaskPriority | ''; cursor?: string }
+  ) {
     const params = new URLSearchParams();
     if (filters.status) params.set('status', filters.status);
     if (filters.priority) params.set('priority', filters.priority);
+    if (filters.cursor) params.set('cursor', filters.cursor);
     const qs = params.toString();
-    return requestJson<{ data: TaskItem[] }>(`${API_BASE}/tasks${qs ? `?${qs}` : ''}`, {
-      auth
-    }).then((r) => r.data);
+    return requestJson<{ data: TaskItem[]; nextCursor: string | null }>(
+      `${API_BASE}/tasks${qs ? `?${qs}` : ''}`, { auth });
   },
 
   createTask(
     auth: AuthRequest,
-    payload: { title: string; description?: string; priority: TaskPriority }
+    payload: { title: string; description?: string; priority: TaskPriority; requestId: string }
   ): Promise<TaskItem> {
     return requestJson<{ data: TaskItem }>(`${API_BASE}/tasks`, {
       method: 'POST',
@@ -146,25 +148,28 @@ export const apiClient = {
 
   updateTaskStatus(
     auth: AuthRequest,
-    taskId: string,
+    task: TaskItem,
     status: TaskStatus
   ): Promise<TaskItem> {
-    return requestJson<{ data: TaskItem }>(`${API_BASE}/tasks/${taskId}/status`, {
+    return requestJson<{ data: TaskItem }>(`${API_BASE}/tasks/${task.id}/status`, {
       method: 'PATCH',
+      version: task.version,
       auth,
       body: { status }
     }).then((r) => r.data);
   },
 
-  deleteTask(auth: AuthRequest, taskId: string): Promise<void> {
-    return requestJson<void>(`${API_BASE}/tasks/${taskId}`, {
+  deleteTask(auth: AuthRequest, task: TaskItem): Promise<void> {
+    return requestJson<void>(`${API_BASE}/tasks/${task.id}`, {
       method: 'DELETE',
+      version: task.version,
       auth
     });
   },
 
   triggerAnalyticsReport(auth: AuthRequest, archive = false): Promise<AnalyticsReport> {
-    return requestJson<AnalyticsReport>(`${ANALYTICS_BASE}/reports?format=json`, {
+    const path = archive ? 'reports?format=json&summary_only=true' : 'summary';
+    return requestJson<AnalyticsReport>(`${ANALYTICS_BASE}/${path}`, {
       method: archive ? 'POST' : 'GET',
       auth
     });

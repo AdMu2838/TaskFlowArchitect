@@ -10,22 +10,18 @@ import {
   UpdateTaskDetailsUseCase,
   UpdateTaskStatusUseCase
 } from '../../application/use-cases/tasks/UpdateTask';
-import { IPasswordHasher, ITokenService } from '../../domain/repositories/ISecurityPorts';
+import { ITokenService } from '../../domain/repositories/ISecurityPorts';
 import { ITaskRepository } from '../../domain/repositories/ITaskRepository';
 import { IUserRepository } from '../../domain/repositories/IUserRepository';
 import { InMemoryTaskRepository, InMemoryUserRepository } from '../database/InMemoryRepositories';
 import { PostgresTaskRepository } from '../database/PostgresTaskRepository';
 import { PostgresUserRepository } from '../database/PostgresUserRepository';
-import { RedisStreamEventPublisher } from '../messaging/EventPublishers';
 import { OutboxRelay } from '../messaging/OutboxRelay';
 import { BcryptPasswordHasher, JwtTokenService } from '../security/SecurityAdapters';
 
 export interface AppContainer {
   tokenService: ITokenService;
-  passwordHasher: IPasswordHasher;
   userRepo: IUserRepository;
-  taskRepo: ITaskRepository;
-  slaResolver: SlaStrategyResolver;
   useCases: {
     registerUser: RegisterUserUseCase;
     loginUser: LoginUserUseCase;
@@ -71,9 +67,8 @@ export class AppContainerFactory {
     if (config.mode === 'production') {
       userRepo = new PostgresUserRepository(config.pool);
       taskRepo = new PostgresTaskRepository(config.pool);
-      const publisher = new RedisStreamEventPublisher(config.redis, config.redisStreamKey);
       const stop = new AbortController();
-      const relay = new OutboxRelay(config.pool, publisher).run(stop.signal);
+      const relay = new OutboxRelay(config.pool, config.redis, config.redisStreamKey).run(stop.signal);
 
       checkHealth = async () => {
         await config.pool.query('SELECT 1');
@@ -98,10 +93,7 @@ export class AppContainerFactory {
 
     return {
       tokenService,
-      passwordHasher,
       userRepo,
-      taskRepo,
-      slaResolver,
       useCases: {
         registerUser: new RegisterUserUseCase(userRepo, passwordHasher, tokenService),
         loginUser: new LoginUserUseCase(userRepo, passwordHasher, tokenService),

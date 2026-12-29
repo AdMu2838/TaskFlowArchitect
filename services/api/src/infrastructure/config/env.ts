@@ -8,7 +8,7 @@ const envSchema = z.object({
   REDIS_URL: z.string().min(1, 'REDIS_URL es obligatorio'),
   REDIS_STREAM_KEY: z.string().min(1).default('taskflow:events'),
   JWT_SECRET: z.string().min(32, 'JWT_SECRET debe tener al menos 32 caracteres'),
-  JWT_EXPIRES_IN: z.string().default('8h'),
+  JWT_EXPIRES_IN: z.string().regex(/^[1-9]\d{0,5}[smhd]$/, 'Usa una duración positiva: 30s, 15m, 8h o 7d').default('8h'),
   CORS_ORIGIN: z.string().default('*')
 });
 

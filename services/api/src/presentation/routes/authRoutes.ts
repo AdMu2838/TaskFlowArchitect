@@ -4,15 +4,18 @@ import { NotFoundError, UnauthorizedError } from '../../domain/errors/DomainErro
 import { AppContainer } from '../../infrastructure/container/AppContainerFactory';
 import { createAuthMiddleware } from '../middlewares/authMiddleware';
 
+const password = z.string().refine(value => Buffer.byteLength(value, 'utf8') <= 72,
+  'La contraseña supera el límite de 72 bytes UTF-8');
+
 const registerSchema = z.object({
   email: z.string().email('Correo electronico invalido').max(255),
   name: z.string().trim().min(2, 'Minimo 2 caracteres').max(120),
-  password: z.string().min(8, 'Minimo 8 caracteres').max(128)
+  password: z.string().min(8, 'Minimo 8 caracteres').pipe(password)
 });
 
 const loginSchema = z.object({
   email: z.string().email('Correo electronico invalido'),
-  password: z.string().min(1, 'Contrasena requerida')
+  password: z.string().min(1, 'Contrasena requerida').pipe(password)
 });
 
 export function createAuthRouter(container: AppContainer): Router {

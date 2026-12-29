@@ -1,12 +1,17 @@
+import asyncio
+import json
 import secrets
-from unittest.mock import patch
+import signal
+from unittest.mock import AsyncMock, patch
 import jwt
 from fastapi.testclient import TestClient
+from redis.exceptions import ConnectionError, ResponseError
 
 from app.config import Settings
 from app.main import create_app
 from app.store import AnalyticsStore
 from app.exporters import CsvReportExporter
+from app.worker import RedisStreamConsumer
 
 
 TEST_SECRET = secrets.token_hex(32)
@@ -133,6 +138,12 @@ def test_http_reports_json_csv_and_jwt_isolation():
         )
         assert res_json.status_code == 200
         assert res_json.json()["summary"]["totalTasks"] == 1
+        summary = client.get("/analytics/summary", headers={"Authorization": f"Bearer {token_a}"}).json()
+        assert summary["summary"] == res_json.json()["summary"]
+        assert "tasks" not in summary
+        assert client.get("/analytics/summary").status_code == 401
+        notifications = client.get("/analytics/notifications", headers={"Authorization": f"Bearer {token_a}"})
+        assert notifications.json()["data"] == summary["recentNotifications"]
 
         res_csv = client.get(
             "/analytics/reports?format=csv",
@@ -195,3 +206,57 @@ def test_archives_only_explicit_reports_for_authenticated_user():
         args = put.call_args.kwargs
         assert args["Key"].startswith("reports/user-123/") and args["Key"].endswith(".csv")
         assert args["Bucket"] == "test-bucket" and args["Body"] == response.content
+        summary = http.post("/analytics/reports?summary_only=true", headers=headers)
+        assert "tasks" not in summary.json()
+        assert "tasks" in json.loads(put.call_args.kwargs["Body"])
+
+
+def test_legacy_delete_survives_restart_and_updates_use_only_one_version(tmp_path):
+    path = str(tmp_path / "analytics.sqlite3")
+    store = AnalyticsStore(path)
+    store.apply_event(_sample_event("old-delete", "task.deleted"))
+    store.close()
+    store = AnalyticsStore(path)
+    store.apply_event(_sample_event("late", "task.created"))
+    assert store.build_user_metrics("user-123")["summary"]["totalTasks"] == 0
+    for version in range(1, 101):
+        event = _sample_event(str(version), "task.updated", task_id="modern")
+        event["task"]["version"] = version
+        store.apply_event(event)
+    assert store._conn.execute("SELECT count(*) FROM processed_events").fetchone()[0] == 1
+    assert store._conn.execute("SELECT version FROM task_versions WHERE task_id='modern'").fetchone()[0] == 100
+    store.close()
+
+
+def test_summary_handles_cancellations_and_deadline_boundary():
+    store = AnalyticsStore(":memory:")
+    store.apply_event(_sample_event("1", "task.updated", "cancel", status="cancelled"))
+    for i, time in enumerate(("14:00:00.000", "14:00:00.001")):
+        store.apply_event(_sample_event(f"done-{i}", "task.completed", f"t-{i}", status="completed",
+                                        completed_at=f"2026-06-01T{time}Z"))
+    full = store.build_user_metrics("user-123")
+    summary = store.build_user_metrics("user-123", details=False)["summary"]
+    assert summary == full["summary"]
+    assert summary["completionRatePercent"] == 100
+    assert summary["slaComplianceRatePercent"] == 50
+    assert summary["averageResolutionSeconds"] == 14400
+    assert {t["taskId"]: t["withinSla"] for t in full["tasks"]} == {"t-0": True, "t-1": False, "cancel": None}
+    store.close()
+
+
+def test_group_recovery_retries_a_disconnect_and_fatal_errors_stop_process():
+    async def run():
+        redis = AsyncMock()
+        redis.xgroup_create.side_effect = [True, ConnectionError("offline"), True]
+        redis.xautoclaim.side_effect = [ResponseError("NOGROUP"), ResponseError("fatal")]
+        store = AnalyticsStore(":memory:")
+        consumer = RedisStreamConsumer(redis, store, Settings(REDIS_URL="redis://localhost", JWT_SECRET=TEST_SECRET))
+        with patch("app.worker.asyncio.sleep", new=AsyncMock()), patch("app.worker.signal.raise_signal") as stop:
+            await consumer.start()
+            await asyncio.gather(consumer._task, return_exceptions=True)
+            assert redis.xgroup_create.await_count == 3
+            assert redis.xautoclaim.await_count == 2
+            stop.assert_called_once_with(signal.SIGTERM)
+        store.close()
+
+    asyncio.run(run())

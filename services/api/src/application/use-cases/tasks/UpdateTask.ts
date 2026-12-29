@@ -5,6 +5,7 @@ import { buildTaskEvent, TaskResponseDto, toTaskResponseDto } from '../../dtos/T
 import { SlaStrategyResolver } from '../../strategies/SlaPolicyStrategy';
 
 export interface UpdateTaskStatusInput {
+  version: number;
   userId: string;
   taskId: string;
   status: TaskStatus;
@@ -25,12 +26,14 @@ export class UpdateTaskStatusUseCase {
     }
 
     task.ensureOwnedBy(input.userId);
+    task.ensureVersion(input.version);
     const changed = task.transitionTo(input.status, now);
 
     if (changed) {
       const strategy = this.slaResolver.resolve(task.priority);
       const eventType = task.status === 'completed' ? 'task.completed' : 'task.updated';
-      await this.taskRepo.commit(task, buildTaskEvent(eventType, task, strategy, now));
+      const saved = await this.taskRepo.commit(task, buildTaskEvent(eventType, task, strategy, now));
+      return toTaskResponseDto(saved, this.slaResolver, now);
     }
 
     return toTaskResponseDto(task, this.slaResolver, now);
@@ -38,6 +41,7 @@ export class UpdateTaskStatusUseCase {
 }
 
 export interface UpdateTaskDetailsInput {
+  version: number;
   userId: string;
   taskId: string;
   title?: string;
@@ -60,6 +64,7 @@ export class UpdateTaskDetailsUseCase {
     }
 
     task.ensureOwnedBy(input.userId);
+    task.ensureVersion(input.version);
 
     let nextDeadline: Date | undefined;
     if (input.priority && input.priority !== task.priority) {
@@ -78,8 +83,8 @@ export class UpdateTaskDetailsUseCase {
     );
 
     const strategy = this.slaResolver.resolve(task.priority);
-    await this.taskRepo.commit(task, buildTaskEvent('task.updated', task, strategy, now));
+    const saved = await this.taskRepo.commit(task, buildTaskEvent('task.updated', task, strategy, now));
 
-    return toTaskResponseDto(task, this.slaResolver, now);
+    return toTaskResponseDto(saved, this.slaResolver, now);
   }
 }

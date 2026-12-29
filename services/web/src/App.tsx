@@ -22,7 +22,7 @@ function readStoredSession(): AuthResponse | null {
       return parsed;
     }
   } catch {
-    window.localStorage.removeItem(STORAGE_KEY);
+    // El almacenamiento puede estar bloqueado por el navegador.
   }
   return null;
 }
@@ -30,9 +30,9 @@ function readStoredSession(): AuthResponse | null {
 export function App() {
   const [session, setSession] = useState(readStoredSession);
   const handleLogout = useCallback(() => {
-    window.localStorage.removeItem(STORAGE_KEY);
+    if (readStoredSession()?.token === session?.token) window.localStorage.removeItem(STORAGE_KEY);
     setSession(null);
-  }, []);
+  }, [session]);
 
   if (!session) {
     return <AuthView onAuthenticated={(auth) => {
@@ -58,9 +58,23 @@ function Dashboard({ session, onLogout }: { session: AuthResponse; onLogout: () 
       }
     } satisfies AuthRequest;
   }, [session, onLogout]);
+  useEffect(() => {
+    const checkSession = () => {
+      if (readStoredSession()?.token !== auth.token) auth.onUnauthorized();
+    };
+    window.addEventListener('storage', checkSession);
+    window.addEventListener('pageshow', checkSession);
+    checkSession();
+    return () => {
+      window.removeEventListener('storage', checkSession);
+      window.removeEventListener('pageshow', checkSession);
+    };
+  }, [auth]);
   const [tasks, setTasks] = useState<TaskItem[]>([]);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [revision, setRevision] = useState(0);
   const [loadingTasks, setLoadingTasks] = useState(false);
-  const [busyTaskId, setBusyTaskId] = useState<string | null>(null);
+  const [changingTask, setChangingTask] = useState(false);
   const [taskError, setTaskError] = useState<string | null>(null);
 
   const [statusFilter, setStatusFilter] = useState<TaskStatus | ''>('');
@@ -70,16 +84,21 @@ function Dashboard({ session, onLogout }: { session: AuthResponse; onLogout: () 
   const [loadingReport, setLoadingReport] = useState(false);
   const [downloadingFormat, setDownloadingFormat] = useState<'csv' | 'json' | null>(null);
   const [reportError, setReportError] = useState<string | null>(null);
+  const [archiveError, setArchiveError] = useState<string | null>(null);
+  const [archiving, setArchiving] = useState(false);
 
   const tasksRequest = useRef(0);
   const reportRequest = useRef(0);
-  const fetchTasks = useCallback(async () => {
+  const fetchTasks = useCallback(async (cursor?: string) => {
     const request = ++tasksRequest.current;
     setLoadingTasks(true);
     setTaskError(null);
     try {
-      const list = await apiClient.listTasks(auth, { status: statusFilter, priority: priorityFilter });
-      if (request === tasksRequest.current) setTasks(list);
+      const page = await apiClient.listTasks(auth, { status: statusFilter, priority: priorityFilter, cursor });
+      if (request === tasksRequest.current) {
+        setTasks(previous => cursor ? previous.concat(page.data) : page.data);
+        setNextCursor(page.nextCursor);
+      }
     } catch (err) {
       if (request === tasksRequest.current) setTaskError(err instanceof Error ? err.message : 'Error al cargar tareas');
     } finally {
@@ -92,27 +111,35 @@ function Dashboard({ session, onLogout }: { session: AuthResponse; onLogout: () 
     const request = ++reportRequest.current;
     setLoadingReport(true);
     setReportError(null);
+    if (archive) {
+      setArchiving(true);
+      setArchiveError(null);
+    }
     try {
       const nextReport = await apiClient.triggerAnalyticsReport(auth, archive);
       if (request === reportRequest.current) setReport(nextReport);
     } catch (err) {
-      if (request === reportRequest.current) setReportError(err instanceof Error ? err.message : 'Error al consultar Servicio B');
+      const message = err instanceof Error ? err.message : 'Error al consultar Servicio B';
+      if (archive) setArchiveError(message);
+      else if (request === reportRequest.current) setReportError(message);
     } finally {
+      if (archive) setArchiving(false);
       if (request === reportRequest.current) setLoadingReport(false);
     }
   }, [auth]);
 
   useEffect(() => {
     void fetchTasks();
-  }, [fetchTasks]);
+  }, [fetchTasks, revision]);
 
   useEffect(() => {
     void fetchReport();
     return () => window.clearTimeout(refreshTimer.current);
   }, [fetchReport]);
 
-  const scheduleAnalyticsRefresh = () => {
+  const refreshAfterChange = () => {
     if (auth.signal.aborted) return;
+    setRevision(current => current + 1);
     window.clearTimeout(refreshTimer.current);
     refreshTimer.current = window.setTimeout(() => {
       void fetchReport();
@@ -120,6 +147,7 @@ function Dashboard({ session, onLogout }: { session: AuthResponse; onLogout: () 
   };
 
   const handleCreateTask = async (payload: {
+    requestId: string;
     title: string;
     description: string;
     priority: TaskPriority;
@@ -127,39 +155,24 @@ function Dashboard({ session, onLogout }: { session: AuthResponse; onLogout: () 
     setTaskError(null);
     try {
       await apiClient.createTask(auth, payload);
-      await fetchTasks();
-      scheduleAnalyticsRefresh();
+      refreshAfterChange();
     } catch (err) {
       setTaskError(err instanceof Error ? err.message : 'No se pudo crear la tarea');
       throw err;
     }
   };
 
-  const handleChangeStatus = async (taskId: string, nextStatus: TaskStatus) => {
-    setBusyTaskId(taskId);
+  const changeTask = async (task: TaskItem, nextStatus?: TaskStatus) => {
+    setChangingTask(true);
     setTaskError(null);
     try {
-      await apiClient.updateTaskStatus(auth, taskId, nextStatus);
-      await fetchTasks();
-      scheduleAnalyticsRefresh();
+      if (nextStatus) await apiClient.updateTaskStatus(auth, task, nextStatus);
+      else await apiClient.deleteTask(auth, task);
+      refreshAfterChange();
     } catch (err) {
-      setTaskError(err instanceof Error ? err.message : 'No se pudo actualizar el estado');
+      setTaskError(err instanceof Error ? err.message : 'No se pudo modificar la tarea');
     } finally {
-      setBusyTaskId(null);
-    }
-  };
-
-  const handleDeleteTask = async (taskId: string) => {
-    setBusyTaskId(taskId);
-    setTaskError(null);
-    try {
-      await apiClient.deleteTask(auth, taskId);
-      await fetchTasks();
-      scheduleAnalyticsRefresh();
-    } catch (err) {
-      setTaskError(err instanceof Error ? err.message : 'No se pudo eliminar la tarea');
-    } finally {
-      setBusyTaskId(null);
+      setChangingTask(false);
     }
   };
 
@@ -202,24 +215,27 @@ function Dashboard({ session, onLogout }: { session: AuthResponse; onLogout: () 
         <TaskBoard
           tasks={tasks}
           loading={loadingTasks}
-          busyTaskId={busyTaskId}
+          changingTask={changingTask}
           statusFilter={statusFilter}
           priorityFilter={priorityFilter}
           onFilterChange={({ status, priority }) => {
+            setTasks([]);
+            setNextCursor(null);
             setStatusFilter(status);
             setPriorityFilter(priority);
           }}
           onCreateTask={handleCreateTask}
-          onChangeStatus={handleChangeStatus}
-          onDeleteTask={handleDeleteTask}
+          onChangeStatus={changeTask}
+          onDeleteTask={changeTask}
+          onLoadMore={nextCursor ? () => fetchTasks(nextCursor) : undefined}
           onRefresh={fetchTasks}
         />
 
         <AnalyticsPanel
           report={report}
-          loading={loadingReport}
+          loading={loadingReport || archiving}
           downloading={downloadingFormat}
-          error={reportError}
+          error={archiveError || reportError}
           onTriggerReport={() => fetchReport(true)}
           onDownload={handleDownloadReport}
         />

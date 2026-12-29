@@ -6,7 +6,6 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
-    analytics_port: int = Field(default=8000, alias="ANALYTICS_PORT")
     redis_url: str = Field(..., alias="REDIS_URL")
     redis_stream_key: str = Field(default="taskflow:events", alias="REDIS_STREAM_KEY")
     redis_consumer_group: str = Field(default="analytics_workers", alias="REDIS_CONSUMER_GROUP")

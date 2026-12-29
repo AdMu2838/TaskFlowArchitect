@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import signal
 from typing import Any, Literal
 from pydantic import AwareDatetime, BaseModel, Field, ValidationError
 import redis.asyncio as aioredis
@@ -70,10 +71,16 @@ class RedisStreamConsumer:
         await self.ensure_consumer_group()
         self._running = True
         self._task = asyncio.create_task(self._consume_loop(), name="redis-stream-worker")
+        self._task.add_done_callback(self._on_exit)
+
+    def _on_exit(self, task: asyncio.Task[None]) -> None:
+        if self._running and not task.cancelled():
+            logger.critical("El consumidor terminó inesperadamente", exc_info=task.exception())
+            signal.raise_signal(signal.SIGTERM)
 
     async def stop(self) -> None:
         self._running = False
-        if self._task:
+        if self._task and not self._task.done():
             self._task.cancel()
             try:
                 await self._task
@@ -82,8 +89,13 @@ class RedisStreamConsumer:
 
     async def _consume_loop(self) -> None:
         cursor = "0-0"
+        recreate_group = False
         while self._running:
             try:
+                if recreate_group:
+                    await self.ensure_consumer_group()
+                    recreate_group = False
+                    cursor = "0-0"
                 cursor, claimed, _ = await self._redis.xautoclaim(
                     self._stream_key, self._group, self._consumer, self._idle_ms,
                     start_id=cursor, count=25,
@@ -96,7 +108,7 @@ class RedisStreamConsumer:
             except ResponseError as exc:
                 if "NOGROUP" not in str(exc):
                     raise
-                await self.ensure_consumer_group()
+                recreate_group = True
             except Exception as exc:  # noqa: BLE001
                 logger.error(
                     json.dumps(
@@ -138,7 +150,7 @@ class RedisStreamConsumer:
             logger.error("Evento inválido enviado a DLQ: %s", entry_id)
             pipe.xadd(f"{self._stream_key}:dlq", {"source_id": entry_id, "payload": raw_payload})
         else:
-            notification = self._store.apply_event(event.model_dump(mode="json"))
+            notification = await asyncio.to_thread(self._store.apply_event, event.model_dump(mode="json"))
             if notification:
                 logger.info(
                     json.dumps(
