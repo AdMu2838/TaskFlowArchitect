@@ -1,10 +1,21 @@
 # TaskFlow Architect
 
-Gestión de tareas con reportes por usuario y notificaciones simuladas. La API guarda la tarea y su evento en PostgreSQL en una sola operación. Un worker procesa los eventos de Redis Streams y calcula las métricas sin consultar las tablas de la API.
+TaskFlow Architect es una aplicación de gestión de tareas con tablero Kanban, prioridades, plazos automáticos, reportes exportables y notificaciones simuladas.
 
-[Inicio](#inicio) · [Scripts de Linux](#scripts-de-linux) · [Arquitectura](#arquitectura) · [Decisiones](#decisiones-de-diseño) · [Pruebas](#pruebas) · [AWS](docs/aws-production-architecture.md)
+La API guarda cada cambio y su evento juntos en PostgreSQL mediante **Transactional Outbox**. Un worker consume los eventos de Redis Streams y calcula las métricas en SQLite sin consultar las tablas de la API.
 
-## Inicio
+[![TaskFlow CI](https://github.com/AdMu2838/TaskFlowArchitect/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/AdMu2838/TaskFlowArchitect/actions/workflows/ci.yml)
+![React](https://img.shields.io/badge/React-web-087ea4)
+![Node.js](https://img.shields.io/badge/Node.js-API-417e38)
+![FastAPI](https://img.shields.io/badge/FastAPI-worker-007f70)
+
+[Inicio rápido](#inicio-rápido) · [Demo](#demo-en-dos-minutos) · [Arquitectura](#arquitectura) · [Decisiones](#decisiones-de-diseño) · [Consistencia](#consistencia-y-recuperación) · [Configuración](#configuración-linux-y-seguridad) · [Scripts de Linux](#scripts-de-linux) · [Pruebas](#pruebas) · [AWS](#producción-en-aws) · [Problemas frecuentes](#problemas-frecuentes) · [Mejoras futuras](#qué-mejoraría-con-una-semana-más)
+
+![Tablero Kanban con tareas de ejemplo pendientes, en progreso, completadas y canceladas](docs/screenshots/tablero.png)
+
+<a id="inicio"></a>
+
+## Inicio rápido
 
 Para probar la aplicación, solo necesitás Docker y Docker Compose v2 o posterior. Ejecutá desde la raíz del repositorio:
 
@@ -14,41 +25,19 @@ docker compose up --build
 
 Abrí **[localhost:8080](http://localhost:8080)** cuando el gateway esté listo. No hace falta ejecutar los scripts, crear `.env` ni tener una cuenta de AWS. El contenedor `init-secrets` genera las claves en el primer arranque y termina con código 0.
 
-## Scripts de Linux
-
-Ejecutá los comandos desde la raíz del repositorio con Bash. Elegí según lo que quieras hacer:
-
-| Objetivo | Comando | Qué cambia |
-| --- | --- | --- |
-| [Preparar una instalación nueva](#preparar-el-entorno-local) | `./scripts/setup.sh init` | Crea `.env` o ajusta sus permisos. |
-| [Comprobar la configuración](#preparar-el-entorno-local) | `./scripts/setup.sh validate` | Usa un contenedor temporal para comprobar Nginx y valida Compose. |
-| [Simular la instalación en un servidor](#aprovisionamiento-de-un-servidor-linux) | `./scripts/setup.sh provision-host --dry-run` | Muestra las acciones previstas sin aplicarlas. |
-| [Instalar en un servidor dedicado](#aprovisionamiento-de-un-servidor-linux) | `sudo ./scripts/setup.sh provision-host` | Modifica el sistema y habilita el servicio de TaskFlow. |
-| [Probar la aplicación completa](#pruebas-de-integración) | `bash scripts/integration.sh` | Crea un entorno temporal, ejecuta las pruebas y lo elimina al salir. |
-
-### Preparar el entorno local
-
-[`scripts/setup.sh`](scripts/setup.sh) permite preparar las claves en un archivo `.env` **antes del primer arranque**. Si ya arrancaste con Docker sin `.env`, omití `init`: generar claves distintas de las guardadas en los volúmenes impediría el siguiente arranque.
-
-```bash
-./scripts/setup.sh init
-./scripts/setup.sh validate
-docker compose up --build
-```
-
-1. **`init`** es la acción predeterminada si ejecutás `./scripts/setup.sh` sin argumentos. Copia la plantilla [`.env.example`](.env.example) y genera una contraseña para PostgreSQL y una clave JWT. Si `.env` ya existe, conserva su contenido. En ambos casos aplica permisos `0600` (solo el propietario puede leer y escribir). Detecta Docker o Podman y, si está disponible `ss`, avisa si los puertos `8080`, `3000` u `8000` están ocupados.
-2. **`validate`** ejecuta `nginx -t` en un contenedor temporal y `docker compose config -q` para verificar la configuración de Compose. Podés usarlo sin ejecutar `init`. Con Docker y Compose disponibles, buscá `test is successful` y `docker-compose.yml valido` en la salida. Si falta alguna herramienta, el script puede omitir la comprobación correspondiente.
-3. **`docker compose up --build`** construye las imágenes y arranca la aplicación. Los dos comandos anteriores solo preparan y comprueban el entorno.
+Para detener la aplicación conservando los datos, ejecutá `docker compose down`. **Añadir `-v` elimina los datos y secretos locales.**
 
 ## Demo en dos minutos
 
 Con la aplicación en marcha, abrí **[localhost:8080](http://localhost:8080)**.
 
-1. Creá una cuenta con tu correo y una contraseña de al menos ocho caracteres y hasta 72 bytes UTF-8.
+1. Creá una cuenta con tu nombre, correo y una contraseña de al menos ocho caracteres y hasta 72 bytes UTF-8.
 2. En **Tablero**, pulsá **Nueva tarea** o la tecla `N`. Creá dos tareas: una **Crítica** y otra **Media**. Podés guardar con `Ctrl + Enter` o `⌘ + Enter`. Para editar, seleccioná el título de la tarjeta. Si cambiás la prioridad, el plazo se recalcula desde la creación original.
 3. Arrastrá la primera tarea a **Completadas** o elegí **Completar** en el menú de la tarjeta. Abrí **Analítica**. Con una cuenta nueva verás una pendiente, una completada y 50 % de progreso. La actualización es asíncrona: si todavía falta el último cambio, pulsá **Actualizar**.
 4. En **Exportar**, elegí CSV o JSON. El tiempo promedio se calcula sobre tareas completadas. Las canceladas no entran en el denominador del progreso.
-5. Volvé al tablero y eliminá una tarea desde su menú. La tarea sale del recuento y la actividad reciente conserva el historial. Cancelar, en cambio, conserva la tarjeta en **Canceladas** e impide reabrirla o editarla.
+5. Volvé al tablero y eliminá una tarea desde su menú. La tarea sale del recuento y la actividad reciente conserva el historial. Si cancelás una tarea, expandí **Canceladas** para ver su tarjeta; ya no se puede reabrir ni editar.
+
+![Panel de Analítica con métricas por estado, progreso, actividad reciente y menú de exportación](docs/screenshots/analitica.png)
 
 | Recurso | Dirección |
 | --- | --- |
@@ -56,8 +45,6 @@ Con la aplicación en marcha, abrí **[localhost:8080](http://localhost:8080)**.
 | Contrato de tareas y autenticación | [OpenAPI en el repositorio](services/api/openapi.yaml) · [GET /api/openapi.yaml](http://localhost:8080/api/openapi.yaml) |
 | Estado del worker | [GET /analytics/health](http://localhost:8080/analytics/health) |
 | Reportes y notificaciones | [Documentación interactiva](http://localhost:8080/analytics/docs) |
-
-`docker compose ps` muestra el estado de cada servicio. Para diagnosticar fallos: `docker compose logs --tail 50 api analytics-worker`. `docker compose down` conserva los volúmenes. **Añadir `-v` elimina los datos y secretos locales.**
 
 ## Arquitectura
 
@@ -106,16 +93,20 @@ sequenceDiagram
     B-->>C: Reporte y últimas notificaciones
 ```
 
-### Consistencia y recuperación
+## Estructura del proyecto
 
-- **Contrato v2.** `GET /api/tasks` trae hasta 50 tareas ordenadas por fecha e ID descendentes. Para continuar, pasá `nextCursor` como parámetro `cursor` con los mismos filtros hasta recibir `null`. Cada columna tiene su propio **Cargar más** y muestra `+` junto al recuento si quedan páginas. La búsqueda (`/`) consulta las páginas restantes de los estados seleccionados y busca el texto en el título o en la descripción. Para editar, cambiar el estado o eliminar, enviá `X-Task-Version` con el número `version` de la tarea leída. Si falta, recibís `400`; ante un `409`, refrescá la tarea y revisá los cambios antes de reintentar. El editor muestra la última versión y conserva los campos que modificaste para que puedas revisarlos antes de guardar.
-- **Creación.** En `POST /api/tasks`, enviá un `requestId` UUID por acción. La web lo reutiliza al reenviar el mismo formulario tras un error. Sin ese campo opcional cada envío crea una tarea. PostgreSQL conserva la clave por usuario incluso después del borrado. Si la tarea ya no existe o su contenido cambió, el reintento devuelve `409`.
-- **Reportes.** El panel usa `GET /analytics/summary`, que agrega las métricas en SQLite y trae las últimas 15 notificaciones. `GET /analytics/reports` descarga el detalle. El botón manual usa `POST /analytics/reports?summary_only=true`: si hay un bucket configurado, guarda el informe completo y devuelve solo el resumen.
-- **Transactional Outbox.** [PostgresTaskRepository](services/api/src/infrastructure/database/PostgresTaskRepository.ts) guarda la mutación y el evento en una sentencia SQL. Una versión obsoleta produce `409` y no genera otro evento. El [publicador](services/api/src/infrastructure/messaging/OutboxRelay.ts) procesa lotes de hasta 25 eventos. Si Redis falla, el lote queda pendiente en PostgreSQL. La API puede seguir aceptando cambios y su estado indica `degraded`.
-- **Réplicas.** La API aplica los archivos SQL en orden y registra cada uno en `schema_migrations` dentro de la misma transacción. Agregá migraciones con nombres nuevos. Un bloqueo de PostgreSQL coordina el arranque; otro elige una sesión para publicar eventos. Las demás réplicas intentan tomar el relevo cada dos segundos.
-- **Reintentos.** Si un proceso cae entre `XADD` y la confirmación en PostgreSQL, puede publicar dos veces. El [worker](services/analytics-worker/app/worker.py) conserva la versión más reciente por tarea, incluso después del borrado. Solo registra identificadores individuales para mensajes antiguos sin versión. Un borrado antiguo también deja una marca que impide restaurar la tarea con otro mensaje antiguo.
-- **Mensajes pendientes.** `XAUTOCLAIM` recupera entregas sin confirmar tras 60 segundos de inactividad. Al tercer intento, los mensajes con formato inválido pasan a `taskflow:events:dlq`. El consumidor reintenta fallos temporales al recuperar el grupo. Ante un fallo fatal se detiene el proceso para que el supervisor lo reinicie.
-- **Límite explícito.** Hay un solo grupo de consumo. Tras persistir cada evento, el worker lo confirma y retira del stream. Antes de añadir otro grupo habría que cambiar esa política. Perder Redis después de publicar o perder SQLite requiere reconciliar datos; la outbox no constituye un respaldo histórico.
+```text
+services/
+├── api/                Autenticación, tareas y publicación de eventos
+├── analytics-worker/   Consumo de eventos, reportes y notificaciones
+└── web/                Tablero, Analítica y pruebas de navegador
+infra/
+├── nginx/              Configuración del gateway local
+└── terraform/          Infraestructura de producción en AWS
+scripts/                Secretos locales, aprovisionamiento y pruebas de integración
+docs/                   Diagramas, capturas y guía de AWS
+docker-compose.yml       Entorno local
+```
 
 ## Decisiones de diseño
 
@@ -130,6 +121,26 @@ La API separa `domain`, `application`, `infrastructure` y `presentation`. El dom
 
 **SOLID en el código.** `Task` valida cambios de estado y propiedad; `UpdateTask` coordina la operación y el repositorio persiste (responsabilidad única). El test de la política crítica sustituye la estrategia sin modificar el caso de uso (abierto/cerrado). Los repositorios comparten el contrato de escritura y rechazan versiones obsoletas (sustitución). Contratos separados para tokens, contraseñas y almacenamiento evitan dependencias innecesarias (segregación e inversión).
 
+## Consistencia y recuperación
+
+### Contrato y reintentos de escritura
+
+- **Listado.** `GET /api/tasks` trae hasta 50 tareas ordenadas por fecha e ID descendentes. Pasá `nextCursor` como parámetro `cursor` con los mismos filtros hasta recibir `null`. Cada columna tiene su propio **Cargar más** y muestra `+` en el recuento si quedan páginas. La búsqueda (`/`) recorre las páginas restantes de los estados seleccionados y compara el título y la descripción.
+- **Edición, cambio de estado y borrado.** Enviá `X-Task-Version` con la versión leída. Si falta, recibís `400`; ante un `409`, refrescá la tarea y revisá los cambios antes de reintentar. El editor muestra la última versión y conserva los campos que modificaste.
+- **Creación.** `POST /api/tasks` admite un `requestId` UUID por acción. La web lo reutiliza al reenviar el mismo formulario tras un error. Sin ese campo, cada envío crea una tarea. PostgreSQL conserva la clave por usuario incluso después del borrado. Si la tarea ya no existe o su contenido cambió, el reintento devuelve `409`.
+
+### Publicación y réplicas
+
+- **Transactional Outbox.** [PostgresTaskRepository](services/api/src/infrastructure/database/PostgresTaskRepository.ts) guarda el cambio y el evento en una sentencia SQL. Una versión obsoleta no genera eventos. El [publicador](services/api/src/infrastructure/messaging/OutboxRelay.ts) procesa lotes de hasta 25 eventos. Si Redis falla, el lote queda pendiente en PostgreSQL; la API puede seguir aceptando cambios y su estado indica `degraded`.
+- **Coordinación.** La API aplica los archivos SQL en orden y registra cada uno en `schema_migrations` dentro de la misma transacción. Agregá migraciones con nombres nuevos. Un bloqueo de PostgreSQL coordina el arranque; otro elige una sesión para publicar eventos. Las otras réplicas intentan tomar el relevo cada dos segundos.
+
+### Consumo y reportes
+
+- **Duplicados y mensajes antiguos.** Una caída entre `XADD` y la confirmación en PostgreSQL puede duplicar la publicación. El [worker](services/analytics-worker/app/worker.py) conserva la versión más reciente por tarea, incluso después del borrado. Solo registra identificadores individuales para mensajes antiguos sin versión. Un borrado antiguo deja una marca que impide restaurar la tarea con otro mensaje antiguo.
+- **Entregas pendientes.** `XAUTOCLAIM` recupera entregas sin confirmar tras 60 segundos de inactividad. Al tercer intento, los mensajes con formato inválido pasan a `taskflow:events:dlq`. El consumidor reintenta fallos temporales al recuperar el grupo y se detiene ante un fallo fatal para que el supervisor lo reinicie.
+- **Reportes.** `GET /analytics/summary` consulta las métricas en SQLite y las últimas 15 notificaciones. `GET /analytics/reports` descarga el detalle. **Actualizar** usa `POST /analytics/reports?summary_only=true`: devuelve el resumen y, si hay un bucket configurado, guarda el informe completo.
+- **Límites de recuperación.** Hay un solo grupo de consumo. Tras persistir el evento, el worker lo confirma y lo retira del stream. Añadir otro grupo requiere cambiar esa política. Perder Redis después de publicar o perder SQLite requiere reconciliar datos; la outbox no es un respaldo histórico.
+
 ## Configuración, Linux y seguridad
 
 - Solo se publican puertos en `127.0.0.1`: Nginx `8080`, API `3000` y worker `8000`. Usá el gateway para aplicar sus límites por IP. Los accesos directos sirven para depuración. Los puertos se pueden cambiar en [`.env.example`](.env.example) copiándolo a `.env`.
@@ -138,6 +149,32 @@ La API separa `domain`, `application`, `infrastructure` y `presentation`. El dom
 - **Migración a v2:** antes de actualizar, pausá las escrituras, dejá que se vacíen la outbox y las entregas pendientes de Redis, y respaldá PostgreSQL y SQLite. Actualizá primero el worker, después todas las API y finalmente la web. Recargá las pestañas antiguas: el contrato de escritura cambió. Revisá las cuentas creadas con la versión anterior: bcrypt no permite identificar por el hash qué claves superaban los 72 bytes. Avisá a los usuarios y coordiná el restablecimiento de esas claves por un canal verificado antes del cambio. No hay recuperación automática de contraseñas.
 - La API valida entradas con Zod y almacena contraseñas con bcrypt. La API y el worker validan JWT `HS256` y usan `sub` para limitar las consultas por usuario. `JWT_EXPIRES_IN` acepta un entero positivo de hasta seis cifras y unidad `s`, `m`, `h` o `d` (por defecto `8h`). La web conserva la sesión en `localStorage` y cierra las demás pestañas del mismo origen al salir o cambiar de cuenta. Un token copiado sigue vigente hasta su vencimiento.
 - [Nginx](infra/nginx/nginx.conf) limita autenticación a 15 peticiones/minuto por IP y tráfico general a 30/segundo, con ráfagas configuradas. Los tres servicios de aplicación se ejecutan sin privilegios de root.
+
+## Scripts de Linux
+
+Ejecutá los comandos desde la raíz del repositorio con Bash:
+
+| Objetivo | Comando | Qué cambia |
+| --- | --- | --- |
+| [Preparar una instalación nueva](#preparar-el-entorno-local) | `./scripts/setup.sh init` | Crea `.env` o ajusta sus permisos. |
+| [Comprobar la configuración](#preparar-el-entorno-local) | `./scripts/setup.sh validate` | Usa un contenedor temporal para comprobar Nginx y valida Compose. |
+| [Simular la instalación en un servidor](#aprovisionamiento-de-un-servidor-linux) | `./scripts/setup.sh provision-host --dry-run` | Muestra las acciones previstas sin aplicarlas. |
+| [Instalar en un servidor dedicado](#aprovisionamiento-de-un-servidor-linux) | `sudo ./scripts/setup.sh provision-host` | Modifica el sistema y habilita el servicio de TaskFlow. |
+| [Probar la aplicación completa](#pruebas-de-integración) | `bash scripts/integration.sh` | Crea un entorno temporal, ejecuta las pruebas y lo elimina al salir. |
+
+### Preparar el entorno local
+
+Usá `init` si querés guardar las claves en `.env` **antes del primer arranque**. Si ya arrancaste sin `.env`, omití `init` para conservar los secretos de los volúmenes.
+
+```bash
+./scripts/setup.sh init
+./scripts/setup.sh validate
+docker compose up --build
+```
+
+1. **`init`** es la acción predeterminada de [`scripts/setup.sh`](scripts/setup.sh). Si falta `.env`, copia [`.env.example`](.env.example) y genera la contraseña de PostgreSQL y la clave JWT. Si `.env` ya existe, conserva su contenido. En ambos casos aplica permisos `0600`, detecta Docker o Podman y, si dispone de `ss`, avisa si los puertos `8080`, `3000` u `8000` están ocupados.
+2. **`validate`** puede ejecutarse por separado. Con Docker y Compose disponibles, buscá `test is successful` y `docker-compose.yml valido` en la salida. Si falta alguna herramienta, puede omitir la comprobación correspondiente.
+3. **`docker compose up --build`** construye las imágenes y arranca la aplicación.
 
 ### Aprovisionamiento de un servidor Linux
 
@@ -214,6 +251,15 @@ Si ya tenés Chromium y las dependencias de `services/web` instaladas, podés ej
 [Ampliar el diagrama](docs/diagrams/aws-architecture.svg) · [Editar en draw.io](docs/diagrams/aws-architecture.drawio) · [Guía de despliegue](docs/aws-production-architecture.md)
 
 La propuesta de producción usa dos zonas de disponibilidad y los valores predeterminados de [Terraform](infra/terraform/). El entorno local no necesita recursos de AWS.
+
+## Problemas frecuentes
+
+| Síntoma | Qué revisar |
+| --- | --- |
+| Un puerto ya está ocupado | Ajustá `GATEWAY_PORT`, `API_PORT` o `ANALYTICS_PORT` en `.env` según [`.env.example`](.env.example). Si cambiás `GATEWAY_PORT`, abrí la web en ese nuevo puerto. |
+| `init-secrets` dice que un valor no coincide con el volumen | Si el entorno se creó con secretos automáticos, dejá vacío el valor que agregaste en `.env` y quitá cualquier valor de reemplazo exportado en la terminal. Si configuraste secretos al instalar, restablecé los valores originales. Conservá los volúmenes. |
+| Analítica todavía no refleja un cambio del tablero | El worker procesa eventos de forma asíncrona. Esperá unos segundos y pulsá **Actualizar**. Si sigue sin aparecer, revisá [el estado de la API y del worker](#demo-en-dos-minutos) y sus logs. |
+| La web no responde | Ejecutá `docker compose ps -a` y `docker compose logs --tail 50 gateway api analytics-worker`. Que `init-secrets` termine con código `0` es normal. |
 
 ## Qué mejoraría con una semana más
 
